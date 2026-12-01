@@ -1,10 +1,40 @@
 # Logistics-Service 物流管理平台
 
+[![CI](https://github.com/Ciren22007524/Logistics-Service/actions/workflows/ci.yml/badge.svg)](https://github.com/Ciren22007524/Logistics-Service/actions/workflows/ci.yml)
+
 獨立的物流服務：對內提供統一 API，對外串接多家物流商。上游（電商／ERP／後台）只認得平台的 Shipment 與狀態，不需要知道各家物流商的差異。
 
 - 後端：Node.js 22 + TypeScript + Fastify，PostgreSQL、Redis（BullMQ）、S3 相容儲存（MinIO）
 - 前端：React + Vite 後台（`web/`），登入串 [auth-service](https://github.com/Ciren22007524/auth-service) 標準 OIDC
 - 物流商：`ECPAY_CVS`（綠界超商取貨，7-11／全家／萊爾富／OK）、`MOCK`（本機模擬，宅配＋超商）
+
+## 架構
+
+```mermaid
+flowchart LR
+  UP["上游系統<br/>電商／ERP／後台"] -- "/v1 API（API key）" --> API["API<br/>Fastify"]
+  ADMIN["後台<br/>React（OIDC 登入）"] --> API
+  API -- "同一個 transaction<br/>Shipment＋outbox 事件" --> PG[("PostgreSQL")]
+  API -- "建單任務" --> Q{{"BullMQ<br/>Redis"}}
+  Q --> W["Worker<br/>建單 · 取標籤 · 處理回調 · 輪詢"]
+  W <-- "CarrierAdapter" --> CAR["物流商<br/>綠界超商／MOCK"]
+  CAR -- "回調（驗簽後入佇列）" --> API
+  W -- "標籤" --> S3[("S3／MinIO")]
+  W --> PG
+  PG -- "outbox dispatcher<br/>FOR UPDATE SKIP LOCKED" --> HOOK["Webhook → 上游<br/>HMAC 簽章、退避重試"]
+```
+
+## 設計重點
+
+| 問題 | 做法 |
+| --- | --- |
+| 上游不想處理各家物流商差異 | 統一的 Shipment 與狀態機；新物流商只要實作 `CarrierAdapter` 並註冊 |
+| 狀態改了但通知沒送出（雙寫） | 狀態更新與 outbox 事件寫在同一個 transaction，由 dispatcher 送 webhook |
+| 多個 worker 同時處理 | dispatcher 用 `FOR UPDATE SKIP LOCKED` 分工；所有任務可重入 |
+| 物流商回調亂序、漏報 | 狀態只能往前跳、不能往回；比已套用事件還舊的回調只留軌跡 |
+| 物流商回調遺失或要追查 | 回調原文先寫入資料庫再驗簽、入佇列；另有排程輪詢久未更新的單 |
+| webhook 送不到上游 | HMAC-SHA256 簽章，1 分鐘到 24 小時退避重試，用盡標記 `DEAD` 並可在後台重送；上游以事件 ID 做冪等 |
+| 物流商金鑰外洩 | AES-256-GCM 應用層加密，支援金鑰輪替；API key 只存 sha256；log 遮罩個資與金鑰 |
 
 ## 連接埠（避開本機既有服務）
 

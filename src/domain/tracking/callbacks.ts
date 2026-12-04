@@ -4,6 +4,7 @@ import { db } from '../../infra/db/pool.js';
 import { findShipmentByCarrierRef, getCarrierAccount } from '../../infra/db/repositories.js';
 import { enqueueCallback } from '../../infra/queue/queues.js';
 import { logger } from '../../lib/logger.js';
+import { callbacksReceived } from '../../metrics/registry.js';
 import { ingestTrackingEvents } from '../shipment/shipment.service.js';
 
 const KEEP_HEADERS = ['content-type', 'user-agent', 'x-forwarded-for', 'x-real-ip', 'x-mock-signature'];
@@ -46,6 +47,7 @@ export async function receiveCallback(
   }
 
   const fail = async (error: string): Promise<CallbackResponse> => {
+    callbacksReceived.inc({ carrier: code, result: 'rejected' });
     await markCallback(callbackId, { error, verified: false, processed: true });
     logger.warn({ callback_id: callbackId, carrier: code, error }, 'callback rejected');
     return adapter.callbackAck('ERROR');
@@ -92,6 +94,7 @@ export async function receiveCallback(
     logger.error({ err, callback_id: callbackId }, 'enqueue callback failed');
     return adapter.callbackAck('ERROR');
   }
+  callbacksReceived.inc({ carrier: code, result: 'accepted' });
   return adapter.callbackAck('OK');
 }
 

@@ -47,6 +47,8 @@ auth-service 本機用 `3000`、`5432`、`16379`，本服務全部改用以下�
 | MinIO S3 API／Console | `29000`／`29001` | `LOGISTICS_MINIO_PORT`／`LOGISTICS_MINIO_CONSOLE` |
 | 後端伺服器（API＋後台頁面） | `4310` | `PORT`（compose：`LOGISTICS_API_PORT`） |
 | （選用）Vite 熱更新 | `5310` | `LOGISTICS_WEB_PORT` |
+| Worker 指標（只有 Worker 分開部署時） | `4311` | `WORKER_METRICS_PORT` |
+| Prometheus（profile `monitoring`） | `29090` | `LOGISTICS_PROMETHEUS_PORT` |
 
 ## 本機開發
 
@@ -161,8 +163,16 @@ const ok = crypto.createHmac('sha256', secret).update(rawBody).digest('hex') ===
 | `poll-scan` | `POLL_TRACKING_CRON`：查詢久未更新的單，並補送卡住的 CREATED／缺標籤的單 |
 | outbox dispatcher | 持續輪詢（`FOR UPDATE SKIP LOCKED`，可多個 worker） |
 | `stale-alert`、`cvs-expiry-check` | 每日（Asia/Taipei） |
+| `health-check` | `HEALTH_CHECK_CRON`（預設每 5 分鐘）：比對告警門檻 |
 
-告警寫結構化 log（`alert: true`），設 `ALERT_WEBHOOK_URL` 可另外推播。
+## 監控與告警
+
+出事怎麼處理見 **[操作手冊 `docs/operations.md`](docs/operations.md)**，每個告警都有對應章節。
+
+- **指標**：`GET /metrics`（Prometheus 格式）。設了 `METRICS_TOKEN` 就要帶 `Authorization: Bearer <token>`；production 沒設 token 不開放。業務指標（建單失敗率、webhook 堆積與 DEAD、回調積壓與 p95 延遲、佇列積壓、卡單）從資料庫現算、只由 API 輸出；程序指標（HTTP、物流商 API 耗時與錯誤、webhook 投遞、建單結果）由各程序輸出，Worker 分開部署時在 `WORKER_METRICS_PORT`。指標不含租戶、訂單編號或個資。
+- **內建告警**：`health-check` 依 `.env` 的 `ALERT_*` 門檻檢查，同一種告警 30 分鐘內只發一次；寫結構化 log（`alert: true`），設 `ALERT_WEBHOOK_URL` 另外推播（Slack／Discord 相容 JSON）。不用架 Prometheus。
+- **Prometheus**：`docker compose --profile monitoring up -d` → `http://localhost:29090`。規則在 `ops/prometheus/alerts.yml`，門檻與內建告警一致；改規則後跑 `promtool test rules ops/prometheus/alerts.test.yml`。
+- **批次處理**：`npm run ops:retry-failed`（物流商恢復後重送失敗單）、`npm run ops:redeliver-dead`（上游恢復後重送 DEAD webhook）。預設只預覽，加 `--yes` 才執行。
 
 ## 後台（`web/`）
 

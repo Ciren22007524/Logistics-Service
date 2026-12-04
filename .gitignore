@@ -152,3 +152,5 @@ vite.config.ts.timestamp-*
 !.env.example
 data/
 web/dist/
+# Prometheus 抓 /metrics 用的 token
+ops/prometheus/metrics-token

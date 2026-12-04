@@ -11,6 +11,8 @@ import { db } from '../infra/db/pool.js';
 import { redis } from '../infra/redis.js';
 import { HttpError, zodDetails } from '../lib/errors.js';
 import { redactPaths } from '../lib/logger.js';
+import { checkMetricsAccess, renderMetrics } from '../metrics/endpoint.js';
+import { httpDuration, httpRequests } from '../metrics/registry.js';
 import { authRoutes } from './auth/routes.js';
 import { publicRoutes } from './callbacks/routes.js';
 import { v1Routes } from './v1/routes.js';
@@ -31,6 +33,14 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
     reply.header('x-request-id', req.id);
     reply.header('x-content-type-options', 'nosniff');
     reply.header('referrer-policy', 'no-referrer');
+  });
+
+  // HTTP 指標：route 用路由樣板（/v1/shipments/:id），不用實際網址，避免標籤數量爆炸、也不把 ID 放進指標
+  app.addHook('onResponse', async (req, reply) => {
+    const route = req.routeOptions.url ?? 'unmatched';
+    if (route === '/metrics') return;
+    httpRequests.inc({ method: req.method, route, status: String(reply.statusCode) });
+    httpDuration.observe({ method: req.method, route }, reply.elapsedTime / 1000);
   });
 
   app.setErrorHandler((err: Error, req, reply) => {
@@ -62,6 +72,15 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
     return reply.code(ok ? 200 : 503).send({ ok, checks });
   });
 
+  // Prometheus 指標（存取控制見 metrics/endpoint.ts；API 程序負責輸出業務指標）
+  app.get('/metrics', async (req, reply) => {
+    const access = checkMetricsAccess(req.headers.authorization);
+    if (access === 'disabled') throw new HttpError(404, 'not_found', 'route not found');
+    if (access === 'unauthorized') throw new HttpError(401, 'unauthenticated', 'metrics token required');
+    const { contentType, body } = await renderMetrics(true);
+    return reply.header('cache-control', 'no-store').type(contentType).send(body);
+  });
+
   await app.register(async (scope) => {
     await scope.register(formbody);
     await scope.register(authRoutes);
@@ -86,7 +105,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
         res.setHeader('cache-control', isHashed ? 'public, max-age=31536000, immutable' : 'no-cache');
       },
     });
-    const apiPrefixes = ['/v1/', '/admin/api/', '/auth/', '/callbacks/', '/cvs/', '/mock-carrier/', '/healthz'];
+    const apiPrefixes = ['/v1/', '/admin/api/', '/auth/', '/callbacks/', '/cvs/', '/mock-carrier/', '/healthz', '/metrics'];
     const sendIndex = (reply: FastifyReply) =>
       reply.header('cache-control', 'no-cache').type('text/html; charset=utf-8').sendFile('index.html');
     app.get('/', (_req, reply) => sendIndex(reply));

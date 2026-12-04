@@ -9,6 +9,7 @@ import { enqueueFetchLabel, enqueueSubmit } from '../infra/queue/queues.js';
 import { alert } from '../lib/alert.js';
 import { HttpError } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
+import { submitOutcomes } from '../metrics/registry.js';
 
 /** 重試退避：30s, 1m, 2m, 4m, 8m…（上限 30 分鐘） */
 export const submitBackoffMs = (attempt: number) => Math.min(30_000 * 2 ** (attempt - 1), 30 * 60_000);
@@ -22,16 +23,24 @@ export type SubmitOutcome = 'submitted' | 'skipped' | 'retry_scheduled' | 'faile
  * 可重入：不是 CREATED 就跳過；已有 tracking_number 就不再送物流商（規格 9.1）。
  */
 export async function submitShipment(shipmentId: string): Promise<SubmitOutcome> {
+  let outcome: SubmitOutcome;
   try {
-    return await withShipmentLock(shipmentId, () => doSubmit(shipmentId));
+    outcome = await withShipmentLock(shipmentId, () => doSubmit(shipmentId));
   } catch (err) {
-    if (err instanceof HttpError && err.code === 'busy') return 'busy';
-    throw err;
+    if (!(err instanceof HttpError && err.code === 'busy')) throw err;
+    outcome = 'busy';
   }
+  submitOutcomes.inc({ carrier: lastCarrier.get(shipmentId) ?? 'unknown', outcome });
+  lastCarrier.delete(shipmentId);
+  return outcome;
 }
+
+/** doSubmit 讀到的物流商代碼，給指標標籤用（避免為了指標再查一次資料庫） */
+const lastCarrier = new Map<string, string>();
 
 async function doSubmit(shipmentId: string): Promise<SubmitOutcome> {
   const s = await getShipment(shipmentId);
+  if (s) lastCarrier.set(shipmentId, s.carrier_code);
   if (!s || s.status !== 'CREATED') return 'skipped';
 
   if (s.tracking_number) {

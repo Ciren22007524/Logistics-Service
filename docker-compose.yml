@@ -7,6 +7,8 @@
 #   MinIO Console     29001  LOGISTICS_MINIO_CONSOLE  9001
 #   後端伺服器        4310   LOGISTICS_API_PORT       4310   （profile: app；含後台頁面）
 #   （選用）Vite      5310   只有改前端要熱更新時才開 npm run dev:web
+#   Worker 指標       4311   WORKER_METRICS_PORT（只有 Worker 分開部署時）
+#   Prometheus        29090  LOGISTICS_PROMETHEUS_PORT（profile: monitoring）
 #
 # 只要基礎服務（後端在主機用 npm run dev）：docker compose up -d --wait
 # 整套用容器跑：                             docker compose --profile app up --build -d
@@ -118,7 +120,24 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
 
+  # ---------- 以下為 profile: monitoring（Prometheus，抓主機上的物流後端） ----------
+  # docker compose --profile monitoring up -d → http://localhost:29090（Alerts 頁看告警）
+  prometheus:
+    profiles: ['monitoring']
+    image: prom/prometheus:v3.5.0
+    command: ['--config.file=/etc/prometheus/prometheus.yml', '--storage.tsdb.retention.time=15d']
+    ports:
+      - '127.0.0.1:${LOGISTICS_PROMETHEUS_PORT:-29090}:9090'
+    volumes:
+      - ./ops/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    # 讓容器用 host.docker.internal 連到主機上的 API（4310）與 Worker（4311）
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    restart: unless-stopped
+
 volumes:
   postgres-data:
   redis-data:
   minio-data:
+  prometheus-data:

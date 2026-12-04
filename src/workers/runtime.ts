@@ -9,6 +9,7 @@ import { logger } from '../lib/logger.js';
 import { startDispatcher } from '../outbox/dispatcher.js';
 import { cvsExpiryCheck, staleAlert } from './daily-checks.js';
 import { fetchLabel } from './fetch-label.js';
+import { runHealthCheck } from './health-check.js';
 import { pollShipment, scanForPolling } from './poll-tracking.js';
 import { submitShipment } from './submit-shipment.js';
 
@@ -42,6 +43,7 @@ export async function startWorkers(): Promise<{ stop: () => Promise<void> }> {
       if (j.name === 'poll-scan') return scanForPolling();
       if (j.name === 'stale-alert') return staleAlert();
       if (j.name === 'cvs-expiry-check') return cvsExpiryCheck();
+      if (j.name === 'health-check') return runHealthCheck();
       return null;
     },
     1,
@@ -53,6 +55,7 @@ export async function startWorkers(): Promise<{ stop: () => Promise<void> }> {
   await scheduled.upsertJobScheduler('poll-scan', { pattern: c.POLL_TRACKING_CRON, tz }, { name: 'poll-scan' });
   await scheduled.upsertJobScheduler('stale-alert', { pattern: c.STALE_ALERT_CRON, tz }, { name: 'stale-alert' });
   await scheduled.upsertJobScheduler('cvs-expiry-check', { pattern: c.CVS_EXPIRY_CRON, tz }, { name: 'cvs-expiry-check' });
+  await scheduled.upsertJobScheduler('health-check', { pattern: c.HEALTH_CHECK_CRON, tz }, { name: 'health-check' });
 
   const dispatcher = startDispatcher();
   logger.info({ env: c.APP_ENV }, 'workers started');

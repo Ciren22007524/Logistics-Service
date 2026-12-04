@@ -1,0 +1,95 @@
+# 告警規則：門檻與內建的 health-check（src/workers/health-check.ts、.env 的 ALERT_*）一致。
+# 每條規則的處理步驟見 docs/operations.md 對應章節（annotations.runbook）。
+groups:
+  - name: logistics
+    rules:
+      - alert: LogisticsSubmitFailureRatioHigh
+        expr: >
+          logistics_shipment_submit_failure_ratio >= 0.2
+          and (logistics_shipments_submitted_last_hour + logistics_shipments_failed_last_hour) >= 10
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: '建單失敗率 {{ $value | humanizePercentage }}（最近 1 小時）'
+          runbook: docs/operations.md#submit_failure_ratio
+
+      - alert: LogisticsCarrierErrorRate
+        # 只有 Prometheus 有：物流商 API 非 ok 的比例（含會自動重試的暫時性錯誤）
+        expr: >
+          sum by (carrier) (rate(logistics_carrier_requests_total{outcome!="ok"}[10m]))
+          / sum by (carrier) (rate(logistics_carrier_requests_total[10m])) > 0.3
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: '{{ $labels.carrier }} API 錯誤比例 {{ $value | humanizePercentage }}'
+          runbook: docs/operations.md#submit_failure_ratio
+
+      - alert: LogisticsOutboxBacklog
+        expr: logistics_outbox_due >= 100 or logistics_outbox_oldest_due_seconds >= 300
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: 'Webhook 堆積：{{ $value }}'
+          runbook: docs/operations.md#outbox_backlog
+
+      - alert: LogisticsOutboxDead
+        expr: logistics_outbox_dead > 0
+        labels: { severity: warning }
+        annotations:
+          summary: '{{ $value }} 筆 webhook 重試用盡，上游沒收到'
+          runbook: docs/operations.md#outbox_dead
+
+      - alert: LogisticsCallbackBacklog
+        expr: logistics_callbacks_oldest_unprocessed_seconds >= 600
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: '物流商回調未處理，最舊已等 {{ $value | humanizeDuration }}'
+          runbook: docs/operations.md#callback_backlog
+
+      - alert: LogisticsCallbackLatencyHigh
+        expr: logistics_callback_latency_p95_seconds >= 120
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: '回調處理延遲 p95 {{ $value | humanizeDuration }}'
+          runbook: docs/operations.md#callback_latency
+
+      - alert: LogisticsCallbacksRejected
+        expr: logistics_callbacks_rejected_last_hour >= 20
+        labels: { severity: warning }
+        annotations:
+          summary: '最近 1 小時 {{ $value }} 筆回調驗簽失敗或格式錯誤'
+          runbook: docs/operations.md#callback_rejected
+
+      - alert: LogisticsQueueBacklog
+        expr: sum by (queue) (logistics_queue_jobs{state=~"waiting|delayed"}) >= 500
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: '佇列 {{ $labels.queue }} 積壓 {{ $value }} 筆'
+          runbook: docs/operations.md#queue_backlog
+
+      - alert: LogisticsStuckCreated
+        expr: logistics_shipments_stuck_created >= 10
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: '{{ $value }} 筆託運單卡在 CREATED 超過 10 分鐘'
+          runbook: docs/operations.md#stuck_created
+
+      - alert: LogisticsBusinessMetricsDown
+        expr: logistics_business_metrics_up == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: '業務指標抓不到：資料庫或 Redis 可能掛了'
+          runbook: docs/operations.md#infra_down
+
+      - alert: LogisticsApiDown
+        expr: up{job="logistics-api"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: '物流後端 /metrics 連不到'
+          runbook: docs/operations.md#infra_down

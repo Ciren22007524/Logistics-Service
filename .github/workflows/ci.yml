@@ -39,3 +39,26 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start with docker compose (no .env)
+        run: docker compose up -d --build
+      - name: Create a MOCK shipment and wait for the label
+        run: |
+          for i in $(seq 1 60); do curl -fs localhost:4310/healthz > /dev/null && break; sleep 3; done
+          key=$(docker compose logs migrate | grep -o 'lsk_[A-Za-z0-9_-]*' | tail -1)
+          id=$(curl -fs -X POST localhost:4310/v1/shipments \
+            -H "Authorization: Bearer $key" -H 'Idempotency-Key: CI-1' -H 'content-type: application/json' \
+            -d '{"external_ref":"CI-1","service_type":"HOME_DELIVERY","recipient":{"name":"王小明","phone":"0912345678","zip":"330","address":"桃園市桃園區某某路1號"},"declared_value":100,"items_summary":"CI"}' \
+            | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+          for i in $(seq 1 30); do
+            curl -fs localhost:4310/v1/shipments/$id -H "Authorization: Bearer $key" | grep -q READY_TO_SHIP && echo "label ready" && exit 0
+            sleep 2
+          done
+          exit 1
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail 100

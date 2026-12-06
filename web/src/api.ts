@@ -65,6 +65,7 @@ export interface Me {
   roles: string[];
   csrf_token: string;
   dev_bypass: boolean;
+  public_demo?: boolean;
 }
 
 export class ApiError extends Error {

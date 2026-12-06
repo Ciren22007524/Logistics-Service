@@ -1,0 +1,35 @@
+# 有自己的網域、主機有公開 IP：Caddy 自動 HTTPS，公開成「免登入展示站」。
+#   ./deploy/deploy.sh caddy
+# .env 需要 DOMAIN（DNS A 紀錄先指到主機）、CREDENTIALS_ENC_KEYS；防火牆開 80、443。
+x-public-demo: &public-demo
+  # 公開展示：免登入、只有 MOCK／綠界測試帳號、租戶與金鑰不可修改、標籤由後端轉送
+  PUBLIC_DEMO: "true"
+  APP_ENV: staging
+  PUBLIC_BASE_URL: https://${DOMAIN:?請在 .env 設定 DOMAIN}
+  TRUST_PROXY: "true"
+  CREDENTIALS_ENC_KEYS: ${CREDENTIALS_ENC_KEYS:?請在 .env 設定 CREDENTIALS_ENC_KEYS（npm run gen:key 或 openssl rand -base64 32）}
+
+services:
+  migrate:
+    environment: *public-demo
+  api:
+    environment: *public-demo
+  worker:
+    environment: *public-demo
+
+  caddy:
+    image: caddy:2.10-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  caddy-data:

@@ -4,7 +4,7 @@
 
 獨立的物流服務：對內提供統一 API，對外串接多家物流商。上游（電商／ERP／後台）只認得平台的 Shipment 與狀態，不需要知道各家物流商的差異。
 
-- 後端：Node.js 22 + TypeScript + Fastify，PostgreSQL、Redis（BullMQ）、S3 相容儲存（MinIO）
+- 後端：Node.js 22 + TypeScript + Fastify，PostgreSQL、Redis（BullMQ）、S3 相容儲存（本機用 SeaweedFS，正式可換 AWS S3／R2）
 - 前端：React + Vite 後台（`web/`），登入串 [auth-service](https://github.com/Ciren22007524/auth-service) 標準 OIDC
 - 物流商：`ECPAY_CVS`（綠界超商取貨，7-11／全家／萊爾富／OK）、`MOCK`（本機模擬，宅配＋超商）
 
@@ -19,7 +19,7 @@ flowchart LR
   Q --> W["Worker<br/>建單 · 取標籤 · 處理回調 · 輪詢"]
   W <-- "CarrierAdapter" --> CAR["物流商<br/>綠界超商／MOCK"]
   CAR -- "回調（驗簽後入佇列）" --> API
-  W -- "標籤" --> S3[("S3／MinIO")]
+  W -- "標籤" --> S3[("S3 相容儲存")]
   W --> PG
   PG -- "outbox dispatcher<br/>FOR UPDATE SKIP LOCKED" --> HOOK["Webhook → 上游<br/>HMAC 簽章、退避重試"]
 ```
@@ -44,9 +44,49 @@ auth-service 本機用 `3000`、`5432`、`16379`，本服務全部改用以下�
 | --- | --- | --- |
 | PostgreSQL | `25432` | `LOGISTICS_PG_PORT` |
 | Redis | `26379` | `LOGISTICS_REDIS_PORT` |
-| MinIO S3 API／Console | `29000`／`29001` | `LOGISTICS_MINIO_PORT`／`LOGISTICS_MINIO_CONSOLE` |
+| S3（SeaweedFS） | `29000` | `LOGISTICS_S3_PORT` |
 | 後端伺服器（API＋後台頁面） | `4310` | `PORT`（compose：`LOGISTICS_API_PORT`） |
 | （選用）Vite 熱更新 | `5310` | `LOGISTICS_WEB_PORT` |
+
+## 快速開始
+
+只需要 [Docker](https://docs.docker.com/get-docker/)，不用 `.env`、不用先架 auth-service：
+
+```bash
+git clone https://github.com/Ciren22007524/Logistics-Service.git
+cd Logistics-Service
+docker compose up -d --build
+```
+
+開 `http://localhost:4310` → 「開發者登入」。第一次啟動會自動建立租戶、MOCK 與綠界測試帳號，上游 API 用的 API key 印在 `docker compose logs migrate`。可以直接在後台「建立測試單」，再用「模擬物流商回調」走完狀態流程。
+
+停止：`docker compose down`；連資料一起清掉：`docker compose down -v`。
+
+> 原本的 `minio/minio` 映像已從 Docker Hub 下架，S3 相容儲存改用 SeaweedFS（`s3` 服務），程式不用改。
+
+## 部署成線上展示站
+
+設 `PUBLIC_DEMO=true` 會進入**公開展示模式**：
+
+- 免登入，訪客以「展示訪客」身分進後台；不會連到 auth-service
+- 只有 MOCK 與綠界官方測試帳號；**租戶（webhook 網址）、API key、物流商帳號只能檢視**，避免訪客設定任意 webhook 目標或存入真實金鑰
+- 標籤改由後端轉送（`LABEL_DOWNLOAD=proxy`），不必對外開放 S3；物流商的 HTML 標籤以 CSP sandbox 顯示
+- 以 `APP_ENV=staging` 執行，仍禁止非 sandbox 的物流商帳號
+
+```bash
+./deploy/install-docker.sh                 # 新主機（Ubuntu／Debian）先裝 Docker
+cp .env.example .env                       # 填 DOMAIN、CREDENTIALS_ENC_KEYS（openssl rand -base64 32）
+./deploy/deploy.sh tunnel                  # 或 ./deploy/deploy.sh caddy
+```
+
+| 方式 | 需要 | 適合 |
+| --- | --- | --- |
+| `./deploy/deploy.sh tunnel`（Cloudflare Tunnel） | `.env` 的 `CLOUDFLARE_TUNNEL_TOKEN`、`DOMAIN`；Public Hostname 的 Service 填 `http://api:4310` | 家用電腦、沒有固定 IP |
+| `./deploy/deploy.sh caddy`（自動 HTTPS） | `.env` 的 `DOMAIN`，DNS 指到主機，開 80／443 | 有公開 IP 的 VPS |
+
+主機約需 1 GB 記憶體。建議每天重置展示資料：`crontab -e` 加入 `0 4 * * * /path/to/Logistics-Service/deploy/reset-demo.sh >> /tmp/logistics-reset.log 2>&1`。
+
+> 需要 PostgreSQL、Redis、S3 三個服務，Render／Fly.io／Cloudflare Containers 這類單一容器平台不適合；要上雲建議用一台小 VPS（例：Oracle Cloud 免費 ARM、Hetzner CX22）。
 
 ## 本機開發
 
@@ -55,7 +95,7 @@ auth-service 本機用 `3000`、`5432`、`16379`，本服務全部改用以下�
 ```bash
 npm install                   # npm workspaces：一次裝好後端與前端套件
 cp .env.example .env          # 填 CREDENTIALS_ENC_KEYS（npm run gen:key）
-docker compose up -d --wait   # PostgreSQL、Redis、MinIO
+docker compose up -d --wait postgres redis s3   # 只起基礎服務
 npm run db:migrate
 npm run db:seed               # 建立租戶、API key、MOCK 與綠界測試帳號（印出一次 API key）
 npm run dev                   # 建置前端後啟動後端（程式改動自動重啟）→ http://localhost:4310
@@ -70,7 +110,7 @@ npm run dev                   # 建置前端後啟動後端（程式改動自動
 | Worker 分開部署 | 後端設 `RUN_WORKER=false`，另跑 `npm run start:worker`（任務可重入，多個程序同時跑也不會重複處理） |
 | 不提供後台頁面 | `SERVE_WEB=false` |
 
-整套用容器跑：`docker compose --profile app up --build -d`（API 容器提供後台，Worker 另一個容器）。
+整套用容器跑：`docker compose up -d --build`（API 容器提供後台，Worker 另一個容器；見上方「快速開始」）。
 
 ## 登入：串接 auth-service（OIDC）
 

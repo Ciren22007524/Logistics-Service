@@ -1,0 +1,32 @@
+# 用 Cloudflare Tunnel 公開成「免登入展示站」（家用電腦也可以，不用開防火牆）：
+#   ./deploy/deploy.sh tunnel
+# .env 需要 CLOUDFLARE_TUNNEL_TOKEN、DOMAIN（Tunnel 的公開網域）、CREDENTIALS_ENC_KEYS；
+# Public Hostname 的 Service 填 http://api:4310
+x-public-demo: &public-demo
+  # 公開展示：免登入、只有 MOCK／綠界測試帳號、租戶與金鑰不可修改、標籤由後端轉送
+  PUBLIC_DEMO: "true"
+  APP_ENV: staging
+  PUBLIC_BASE_URL: https://${DOMAIN:?請在 .env 設定 DOMAIN}
+  TRUST_PROXY: "true"
+  CREDENTIALS_ENC_KEYS: ${CREDENTIALS_ENC_KEYS:?請在 .env 設定 CREDENTIALS_ENC_KEYS（npm run gen:key 或 openssl rand -base64 32）}
+
+services:
+  migrate:
+    environment: *public-demo
+  api:
+    environment: *public-demo
+  worker:
+    environment: *public-demo
+
+  tunnel:
+    image: cloudflare/cloudflared:2026.10.2
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?請在 .env 設定 CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - api
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+

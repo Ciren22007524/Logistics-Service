@@ -59,7 +59,11 @@ function Layout({ me }: { me: Me }) {
         <div className="sidebar-foot">
           <div>{me.name ?? me.email ?? me.sub}</div>
           {me.email && me.name && <div>{me.email}</div>}
-          {me.dev_bypass && <div className="badge warn">開發登入</div>}
+          {me.public_demo ? (
+            <div className="badge warn">展示模式</div>
+          ) : (
+            me.dev_bypass && <div className="badge warn">開發登入</div>
+          )}
           <div className="row">
             <button className="small" onClick={() => logout(false)}>登出</button>
             {!me.dev_bypass && (

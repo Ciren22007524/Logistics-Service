@@ -11,12 +11,12 @@ const ERRORS: Record<string, string> = {
 
 export function LoginPage() {
   const [params] = useSearchParams();
-  const [cfg, setCfg] = useState<{ oidc: boolean; issuer: string | null; dev_bypass: boolean } | null>(null);
+  const [cfg, setCfg] = useState<{ oidc: boolean; issuer: string | null; dev_bypass: boolean; public_demo?: boolean } | null>(null);
   const error = params.get('error');
   const returnTo = params.get('return_to') ?? '/';
 
   useEffect(() => {
-    api<{ oidc: boolean; issuer: string | null; dev_bypass: boolean }>('/auth/config').then(setCfg).catch(() => setCfg(null));
+    api<{ oidc: boolean; issuer: string | null; dev_bypass: boolean; public_demo?: boolean }>('/auth/config').then(setCfg).catch(() => setCfg(null));
   }, []);
 
   const go = () => {
@@ -38,7 +38,17 @@ export function LoginPage() {
             <p className="muted" style={{ fontSize: 12 }}>{cfg.issuer}</p>
           </>
         )}
-        {cfg && !cfg.oidc && cfg.dev_bypass && (
+        {cfg?.public_demo && (
+          <>
+            <div className="alert warn">
+              線上展示版：免登入，所有訪客共用同一份模擬資料，請勿輸入真實個資。租戶、API key 與物流商帳號僅供檢視。
+            </div>
+            <button className="primary" onClick={go}>
+              以訪客身分進入
+            </button>
+          </>
+        )}
+        {cfg && !cfg.public_demo && !cfg.oidc && cfg.dev_bypass && (
           <>
             <div className="alert warn">尚未設定 OIDC client，使用本機開發登入（僅 development）。</div>
             <button className="primary" onClick={go}>

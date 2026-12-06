@@ -93,6 +93,15 @@ const schema = z.object({
     .string()
     .optional()
     .transform((v) => (v === undefined ? undefined : v === 'true')),
+  /**
+   * 公開展示模式：免登入（訪客身分）、預設啟用 MOCK、禁止修改租戶／API key／物流商帳號，
+   * 標籤改由後端轉送（不必對外開放 S3）。只用於展示站，不要放真實資料。
+   */
+  PUBLIC_DEMO: bool,
+  /** redirect：導向 S3 短效簽名網址（預設）；proxy：由後端讀取後回傳 */
+  LABEL_DOWNLOAD: z.enum(['redirect', 'proxy']).optional(),
+  /** migrate 完成後建立展示用租戶與 MOCK 帳號（已有租戶時略過） */
+  SEED_DEMO_DATA: bool,
 });
 
 export type Config = Omit<z.infer<typeof schema>, 'ADMIN_WEB_URL' | 'OIDC_REDIRECT_URI'> & {
@@ -103,6 +112,8 @@ export type Config = Omit<z.infer<typeof schema>, 'ADMIN_WEB_URL' | 'OIDC_REDIRE
   oidcEnabled: boolean;
   devBypass: boolean;
   secureCookies: boolean;
+  publicDemo: boolean;
+  labelDownload: 'redirect' | 'proxy';
 };
 
 let cached: Config | undefined;
@@ -120,10 +131,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ADMIN_WEB_URL: c.ADMIN_WEB_URL ?? c.PUBLIC_BASE_URL,
     OIDC_REDIRECT_URI: c.OIDC_REDIRECT_URI ?? new URL('/auth/callback', c.PUBLIC_BASE_URL).toString(),
     isProduction,
-    mockCarrierEnabled: c.ENABLE_MOCK_CARRIER ?? !isProduction,
-    oidcEnabled: Boolean(c.OIDC_CLIENT_ID && c.OIDC_CLIENT_SECRET),
-    devBypass: c.AUTH_DEV_BYPASS && (c.APP_ENV === 'development' || c.APP_ENV === 'test'),
+    mockCarrierEnabled: c.ENABLE_MOCK_CARRIER ?? (c.PUBLIC_DEMO || !isProduction),
+    // 公開展示一律不走 OIDC，避免把展示站接到真正的登入服務
+    oidcEnabled: !c.PUBLIC_DEMO && Boolean(c.OIDC_CLIENT_ID && c.OIDC_CLIENT_SECRET),
+    devBypass: c.PUBLIC_DEMO || (c.AUTH_DEV_BYPASS && (c.APP_ENV === 'development' || c.APP_ENV === 'test')),
     secureCookies: c.PUBLIC_BASE_URL.startsWith('https://'),
+    publicDemo: c.PUBLIC_DEMO,
+    labelDownload: c.LABEL_DOWNLOAD ?? (c.PUBLIC_DEMO ? 'proxy' : 'redirect'),
   };
 }
 

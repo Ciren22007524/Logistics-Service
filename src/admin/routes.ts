@@ -31,6 +31,7 @@ import {
   updateTenant,
 } from '../infra/db/repositories.js';
 import { enqueueFetchLabelForce } from '../infra/queue/queues.js';
+import { getObject } from '../infra/storage/s3.js';
 import { HttpError, badRequest, notFound } from '../lib/errors.js';
 import { toTaipeiIso } from '../lib/time.js';
 import { webhookEnvelope, type OutboxRow } from '../outbox/outbox.js';
@@ -52,6 +53,14 @@ const tenantOut = (t: Awaited<ReturnType<typeof listTenants>>[number]) => ({
 
 export async function adminRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAdmin);
+  // 公開展示：租戶（webhook 網址）、API key、物流商帳號（金鑰）不開放修改，
+  // 避免訪客設定任意 webhook 目標或存入真實金鑰
+  app.addHook('preHandler', async (req) => {
+    if (!config().publicDemo || req.method === 'GET') return;
+    const path = req.routeOptions.url ?? '';
+    if (/\/(tenants|carrier-accounts)(\/|$)/.test(path))
+      throw new HttpError(403, 'public_demo_read_only', '線上展示版不開放修改租戶、API key 與物流商帳號');
+  });
 
   app.get('/dashboard', async () => {
     const [byStatus, outbox, callbacks, recentFailed] = await Promise.all([
@@ -172,6 +181,17 @@ export async function adminRoutes(app: FastifyInstance) {
   app.get<{ Params: { id: string } }>('/shipments/:id/label', async (req, reply) => {
     const s = await getShipment(req.params.id);
     if (!s) throw notFound('shipment');
+    if (config().labelDownload === 'proxy') {
+      if (!s.label_url) throw new HttpError(409, 'label_not_ready', '標籤尚未產生');
+      const body = await getObject(s.label_url);
+      return reply
+        .header('cache-control', 'no-store')
+        .header('content-type', s.label_content_type ?? 'application/octet-stream')
+        .header('x-content-type-options', 'nosniff')
+        // 物流商提供的 HTML 標籤（綠界）在沙箱內顯示，不能執行腳本或讀取本站 cookie
+        .header('content-security-policy', "sandbox; default-src 'none'; img-src * data:; style-src 'unsafe-inline' *")
+        .send(Buffer.from(body));
+    }
     return reply.header('cache-control', 'no-store').redirect(await labelSignedUrl(s), 302);
   });
 

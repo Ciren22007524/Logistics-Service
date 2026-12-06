@@ -21,6 +21,7 @@ export async function authRoutes(app: FastifyInstance) {
     oidc: config().oidcEnabled,
     issuer: config().oidcEnabled ? config().OIDC_ISSUER : null,
     dev_bypass: config().devBypass,
+    public_demo: config().publicDemo,
   }));
 
   app.get<{ Querystring: { return_to?: string } }>('/auth/login', async (req, reply) => {
@@ -28,7 +29,10 @@ export async function authRoutes(app: FastifyInstance) {
     const c = config();
     if (!c.oidcEnabled) {
       if (!c.devBypass) throw new HttpError(503, 'oidc_not_configured', '尚未設定 auth-service（OIDC_CLIENT_ID / SECRET）');
-      await createSession(reply, { sub: 'dev', email: 'dev@localhost', name: '本機開發者', roles: ['dev'], devBypass: true });
+      const user = c.publicDemo
+        ? { sub: 'public-demo', email: 'visitor@demo.invalid', name: '展示訪客', roles: ['demo'] }
+        : { sub: 'dev', email: 'dev@localhost', name: '本機開發者', roles: ['dev'] };
+      await createSession(reply, { ...user, devBypass: true });
       return reply.redirect(webUrl(returnTo));
     }
     const { url, tx } = await startLogin(returnTo);
@@ -94,6 +98,7 @@ export async function authRoutes(app: FastifyInstance) {
       roles: s.roles,
       csrf_token: s.csrf,
       dev_bypass: Boolean(s.devBypass),
+      public_demo: config().publicDemo,
       roles_checked_at: s.rolesCheckedAt ?? null,
       auto_refresh: Boolean(s.refreshToken),
     };

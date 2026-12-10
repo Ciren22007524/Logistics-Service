@@ -35,6 +35,7 @@ import { HttpError, badRequest, notFound } from '../lib/errors.js';
 import { toTaipeiIso } from '../lib/time.js';
 import { webhookEnvelope, type OutboxRow } from '../outbox/outbox.js';
 import { registerTrackingReconciliation } from './tracking-reconciliation.js';
+import { registerExceptionCases, validBigintId } from './exception-cases.js';
 import { registerShippingPerformance } from './shipping-performance.js';
 
 const actorOf = (req: { admin?: { email: string | null; sub: string } }): Actor => ({
@@ -47,7 +48,6 @@ const iso = <T extends object>(row: T, keys: (keyof T)[]) => {
   return out;
 };
 
-const validBigintId = (id: string) => /^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n;
 
 const tenantOut = (t: Awaited<ReturnType<typeof listTenants>>[number]) => ({
   ...iso(t, ['created_at']),
@@ -58,6 +58,7 @@ export async function adminRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAdmin);
   registerTrackingReconciliation(app);
   registerShippingPerformance(app);
+  registerExceptionCases(app);
 
   app.get('/dashboard', async () => {
     const [byStatus, outbox, callbacks, recentFailed] = await Promise.all([
@@ -82,38 +83,52 @@ export async function adminRoutes(app: FastifyInstance) {
   });
 
   app.get('/exceptions', async (req) => {
-    const { kind, offset, limit } = parseOrThrow(
+    const { kind, offset, limit, assignment } = parseOrThrow(
       z.object({
         kind: z.enum(['shipment', 'webhook', 'label', 'callback']).optional(),
+        assignment: z.enum(['mine', 'unassigned', 'tracked']).optional(),
         offset: z.coerce.number().int().min(0).max(2147483647).default(0),
         limit: z.coerce.number().int().min(1).max(100).default(30),
       }),
       req.query,
     );
     const r = await db().query(
-      `SELECT kind, id, tenant_name, shipment_id, external_ref, description, attempt_count, last_error, last_attempt_at, created_at, can_retry
+      `SELECT kind, id, tenant_name, shipment_id, external_ref, description, attempt_count, last_error, last_attempt_at, created_at, can_retry,
+         case_id, owner_name, COALESCE(owner_sub = $5, FALSE) AS is_mine, case_state
        FROM (
          SELECT 'shipment' AS kind, s.id::text AS id, t.name AS tenant_name, s.id::text AS shipment_id,
-           s.external_ref, s.carrier_code AS description, s.attempt_count, s.last_error,
-           s.updated_at AS last_attempt_at, s.created_at, TRUE AS can_retry
+           s.external_ref, s.carrier_code AS description, s.attempt_count, COALESCE(s.last_error, ec.initial_error) AS last_error,
+           s.updated_at AS last_attempt_at, s.created_at, (s.status = 'FAILED') AS can_retry,
+           ec.id AS case_id, ec.owner_sub, ec.owner_name,
+           CASE s.status WHEN 'FAILED' THEN 'open' WHEN 'CREATED' THEN 'pending'
+             WHEN 'CANCELLED' THEN 'closed' ELSE 'recovered' END AS case_state
          FROM shipments s JOIN tenants t ON t.id = s.tenant_id
-         WHERE s.status = 'FAILED' AND ($1::text IS NULL OR $1 = 'shipment')
+         LEFT JOIN exception_cases ec ON ec.shipment_id = s.id
+         WHERE (s.status = 'FAILED' OR ($4::text = 'mine' AND ec.owner_sub = $5) OR ($4 = 'tracked' AND ec.id IS NOT NULL))
+           AND ($1::text IS NULL OR $1 = 'shipment')
          UNION ALL
          SELECT 'webhook', o.id::text, t.name, o.payload->'data'->>'shipment_id',
-           o.payload->'data'->>'external_ref', o.event_type, o.attempt_count, o.last_error,
-           o.last_attempt_at, o.created_at, TRUE
+           o.payload->'data'->>'external_ref', o.event_type, o.attempt_count, COALESCE(o.last_error, ec.initial_error),
+           o.last_attempt_at, o.created_at, (o.status = 'DEAD'),
+           ec.id, ec.owner_sub, ec.owner_name,
+           CASE WHEN o.status = 'DEAD' THEN 'open' WHEN o.status = 'PENDING' THEN 'pending'
+             WHEN o.last_error IS NOT NULL THEN 'closed' ELSE 'recovered' END
          FROM outbox_events o JOIN tenants t ON t.id = o.tenant_id
-         WHERE o.status = 'DEAD' AND ($1::text IS NULL OR $1 = 'webhook')
+         LEFT JOIN exception_cases ec ON ec.outbox_event_id = o.id
+         WHERE (o.status = 'DEAD' OR ($4 = 'mine' AND ec.owner_sub = $5) OR ($4 = 'tracked' AND ec.id IS NOT NULL))
+           AND ($1::text IS NULL OR $1 = 'webhook')
          UNION ALL
          SELECT 'label', s.id::text, t.name, s.id::text, s.external_ref, s.carrier_code,
-           s.label_attempt_count, s.label_error, s.label_failed_at, s.created_at, TRUE
+           s.label_attempt_count, s.label_error, s.label_failed_at, s.created_at, TRUE,
+           NULL::bigint, NULL::text, NULL::text, NULL::text
          FROM shipments s JOIN tenants t ON t.id = s.tenant_id
          WHERE s.label_failed_at IS NOT NULL AND s.label_url IS NULL AND s.status NOT IN ('CANCELLED', 'FAILED')
            AND ($1::text IS NULL OR $1 = 'label')
          UNION ALL
          SELECT 'callback', c.id::text, t.name, c.shipment_id::text, s.external_ref, c.carrier_code,
            c.attempt_count, c.error, c.last_attempt_at, c.received_at,
-           (c.kind = 'TRACKING' AND c.verified IS TRUE AND c.processed_at IS NULL AND c.last_attempt_at IS NOT NULL)
+           (c.kind = 'TRACKING' AND c.verified IS TRUE AND c.processed_at IS NULL AND c.last_attempt_at IS NOT NULL),
+           NULL::bigint, NULL::text, NULL::text, NULL::text
          FROM carrier_callbacks c
          LEFT JOIN shipments s ON s.id = c.shipment_id
          LEFT JOIN carrier_accounts a ON a.id = c.carrier_account_id
@@ -122,9 +137,11 @@ export async function adminRoutes(app: FastifyInstance) {
            AND (c.verified IS FALSE OR c.processed_at IS NOT NULL OR c.last_attempt_at IS NOT NULL)
            AND ($1::text IS NULL OR $1 = 'callback')
        ) exceptions
+       WHERE $4 IS NULL OR ($4 = 'unassigned' AND case_state = 'open' AND owner_sub IS NULL)
+         OR ($4 = 'mine' AND owner_sub = $5) OR ($4 = 'tracked' AND case_id IS NOT NULL)
        ORDER BY COALESCE(last_attempt_at, created_at) DESC, kind, id
        LIMIT $2 OFFSET $3`,
-      [kind ?? null, limit + 1, offset],
+      [kind ?? null, limit + 1, offset, assignment ?? null, req.admin!.sub],
     );
     return {
       data: r.rows.slice(0, limit).map((row) => iso(row, ['last_attempt_at', 'created_at'])),

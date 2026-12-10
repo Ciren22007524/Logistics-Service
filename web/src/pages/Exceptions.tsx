@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { api, qs } from '../api';
 import { Badge, ErrorBox, Loading, Time, useAction, useAsync } from '../components/ui';
@@ -10,6 +10,12 @@ const ITEMS = {
   callback: { title: '物流商回調異常', action: '重新處理回調', endpoint: (id: string) => `/callbacks/${id}/retry` },
 };
 type Kind = keyof typeof ITEMS;
+type Assignment = '' | 'unassigned' | 'mine' | 'tracked';
+
+const STATE = { open: '待處理', pending: '等待重試結果', recovered: '已恢復', closed: '已結束' };
+const ACTIVITY = { claim: '認領案件', release: '釋出案件', note: '新增備註', retry: '要求重試' };
+
+const activityPath = ({ kind, id }: Pick<ExceptionItem, 'kind' | 'id'>) => `/admin/api/exceptions/${kind}/${id}/activity`;
 
 interface ExceptionItem {
   kind: Kind;
@@ -23,6 +29,71 @@ interface ExceptionItem {
   last_error: string | null;
   last_attempt_at: string | null;
   created_at: string;
+  case_id: string | null;
+  case_state: keyof typeof STATE | null;
+  owner_name: string | null;
+  is_mine: boolean;
+}
+
+interface ActivityItem {
+  key: string;
+  action: keyof typeof ACTIVITY;
+  actor_name: string;
+  note: string | null;
+  created_at: string;
+}
+
+function CaseActivity({ item, onClose }: { item: ExceptionItem; onClose: () => void }) {
+  const [page, setPage] = useState(0);
+  const [note, setNote] = useState('');
+  const action = useAction();
+  const path = activityPath(item);
+  const { data, loading, error, reload } = useAsync(
+    () => api<{ data: ActivityItem[]; has_more: boolean }>(`${path}${qs({ offset: String(page * 30) })}`),
+    [path, page],
+  );
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (await action.run(() => api(path, { method: 'POST', json: { action: 'note', note } }), '已儲存備註')) {
+      setNote('');
+      if (page === 0) reload();
+      else setPage(0);
+    }
+  };
+  return (
+    <section className="card stack" aria-label="案件處理紀錄">
+      <div className="page-head">
+        <h2>處理紀錄 · {item.kind === 'webhook' ? `evt_${item.id}` : item.external_ref ?? item.id}</h2>
+        <button onClick={onClose}>關閉紀錄</button>
+      </div>
+      <ErrorBox error={error} />
+      {loading ? <Loading /> : !error && data && (
+        <>
+          {data.data.length === 0 && <div className="muted">沒有處理紀錄</div>}
+          {data.data.map((entry) => (
+            <div key={entry.key}>
+              <strong>{ACTIVITY[entry.action]}</strong> · {entry.actor_name} · <Time value={entry.created_at} />
+              {entry.note && <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{entry.note}</div>}
+            </div>
+          ))}
+          {(page > 0 || data.has_more) && (
+            <div className="row">
+              <button disabled={page === 0 || action.busy} onClick={() => setPage(page - 1)}>較新紀錄</button>
+              <button disabled={!data.has_more || action.busy} onClick={() => setPage(page + 1)}>較早紀錄</button>
+            </div>
+          )}
+        </>
+      )}
+      <form className="stack" onSubmit={(event) => void submit(event)}>
+        <label className="field">
+          處理備註
+          <textarea value={note} onChange={(event) => setNote(event.target.value)} rows={3} maxLength={2000} required />
+        </label>
+        <div className="row"><button disabled={action.busy || !note.trim()}>新增備註</button></div>
+      </form>
+      <div aria-live="polite">{action.view}</div>
+    </section>
+  );
 }
 
 const PAGE_SIZE = 30;
@@ -30,13 +101,27 @@ const PAGE_SIZE = 30;
 export function ExceptionsPage() {
   const [kind, setKind] = useState<Kind | ''>('');
   const [page, setPage] = useState(0);
+  const [assignment, setAssignment] = useState<Assignment>('');
+  const [activity, setActivity] = useState<ExceptionItem | null>(null);
   const { data, error, loading, reload } = useAsync(
     () => api<{ data: ExceptionItem[]; has_more: boolean }>(
-      `/admin/api/exceptions${qs({ kind, offset: String(page * PAGE_SIZE), limit: String(PAGE_SIZE) })}`,
+      `/admin/api/exceptions${qs({ kind, assignment, offset: String(page * PAGE_SIZE), limit: String(PAGE_SIZE) })}`,
     ),
-    [kind, page],
+    [kind, page, assignment],
   );
   const action = useAction();
+
+  const updateOwnership = async (item: ExceptionItem, change: 'claim' | 'release') => {
+    const ok = await action.run(
+      () => api(activityPath(item), { method: 'POST', json: { action: change } }),
+      change === 'claim' ? '已認領案件' : '已釋出案件',
+    );
+    if (ok) {
+      setActivity(null);
+      if (page === 0) reload();
+      else setPage(0);
+    }
+  };
 
   const retry = async (item: ExceptionItem) => {
     const { action: label, endpoint } = ITEMS[item.kind];
@@ -45,6 +130,12 @@ export function ExceptionsPage() {
       `已排程${label}`,
     );
     if (!ok) return;
+    setActivity(null);
+    if (item.is_mine && assignment !== 'mine') {
+      setAssignment('mine');
+      setPage(0);
+      return;
+    }
     if (page === 0) reload();
     else setPage(0);
   };
@@ -61,17 +152,35 @@ export function ExceptionsPage() {
             onChange={(event) => {
               setKind(event.target.value as Kind | '');
               setPage(0);
+              setActivity(null);
               action.setMessage(null);
             }}
           >
             <option value="">全部異常</option>
             {Object.entries(ITEMS).map(([key, item]) => <option key={key} value={key}>{item.title}</option>)}
           </select>
-          <button disabled={loading || action.busy} onClick={reload}>重新整理</button>
+          <select
+            aria-label="案件篩選"
+            value={assignment}
+            disabled={loading || action.busy}
+            onChange={(event) => {
+              setAssignment(event.target.value as Assignment);
+              setPage(0);
+              setActivity(null);
+              action.setMessage(null);
+            }}
+          >
+            <option value="">全部待處理</option>
+            <option value="unassigned">未認領</option>
+            <option value="mine">我的案件</option>
+            <option value="tracked">有處理紀錄</option>
+          </select>
+          <button disabled={loading || action.busy} onClick={() => { setActivity(null); reload(); }}>重新整理</button>
         </div>
       </div>
       <ErrorBox error={error} />
       <div aria-live="polite">{action.view}</div>
+      {activity && <CaseActivity key={activity.case_id} item={activity} onClose={() => setActivity(null)} />}
       {loading ? <Loading /> : !error && data && (
         <>
           <div className="table-wrap">
@@ -80,16 +189,17 @@ export function ExceptionsPage() {
                 <tr>
                   <th>異常</th>
                   <th>租戶／託運單</th>
-                  <th>失敗原因</th>
+                  <th>最近失敗原因</th>
                   <th>最近嘗試</th>
-                  <th>處理</th>
+                  <th>認領與處理</th>
                 </tr>
               </thead>
               <tbody>
                 {data.data.map((item) => (
                   <tr key={`${item.kind}:${item.id}`}>
                     <td>
-                      <Badge tone="danger">{ITEMS[item.kind].title}</Badge>
+                      <Badge tone={item.case_state === 'recovered' ? 'ok' : item.case_state === 'pending' ? 'info' : 'danger'}>{ITEMS[item.kind].title}</Badge>
+                      {item.case_id && item.case_state && <div>{STATE[item.case_state]}</div>}
                       <div className="mono">{item.description}</div>
                       {item.kind === 'callback' && <Link to={`/carrier-callbacks?id=${item.id}`}>回調 #{item.id}</Link>}
                       {item.kind === 'webhook' && <div className="muted mono">evt_{item.id}</div>}
@@ -107,16 +217,28 @@ export function ExceptionsPage() {
                       {item.attempt_count !== null && <div className="muted">嘗試 {item.attempt_count} 次</div>}
                     </td>
                     <td>
+                      {item.owner_name && <div>{item.owner_name}{item.is_mine && '（我）'}</div>}
+                      <div className="row">
+                      {item.case_state === 'open' && !item.owner_name && (
+                        <button className="small" disabled={action.busy} onClick={() => void updateOwnership(item, 'claim')}>認領</button>
+                      )}
+                      {item.is_mine && (
+                        <button className="small" disabled={action.busy} onClick={() => void updateOwnership(item, 'release')}>釋出</button>
+                      )}
+                      {item.case_id && (
+                        <button className="small" disabled={action.busy} onClick={() => setActivity(item)}>處理紀錄</button>
+                      )}
                       {item.can_retry && (
                         <button className="small" disabled={action.busy} onClick={() => void retry(item)}>
                           {ITEMS[item.kind].action}
                         </button>
                       )}
+                      </div>
                     </td>
                   </tr>
                 ))}
                 {data.data.length === 0 && (
-                  <tr><td colSpan={5} className="muted">此頁沒有待處理異常</td></tr>
+                  <tr><td colSpan={5} className="muted">此頁沒有符合條件的異常</td></tr>
                 )}
               </tbody>
             </table>

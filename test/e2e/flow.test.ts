@@ -458,7 +458,12 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
       app.inject({ method: 'POST', url: redeliver, headers: admin }),
     ]);
     expect(redeliveries.map((response) => response.statusCode).sort()).toEqual([200, 409]);
+    const activity = `/admin/api/exceptions/shipment/${id}/activity`;
+    expect((await app.inject({ method: 'POST', url: activity, headers: admin, payload: { action: 'claim' } })).statusCode).toBe(200);
     expect((await app.inject({ method: 'POST', url: `/admin/api/shipments/${id}/retry`, headers: admin })).statusCode).toBe(200);
+    const mine = await app.inject({ url: url + '?assignment=mine', headers: admin });
+    expect(mine.json().data).toEqual([expect.objectContaining({ id, case_state: 'pending', is_mine: true })]);
+    expect((await app.inject({ url: activity, headers: admin })).json().data[0].action).toBe('retry');
 
     const refreshed = await app.inject({ url, headers: admin });
     expect(refreshed.json().data.find((item: { shipment_id: string }) => item.shipment_id === id)).toBeUndefined();
@@ -751,6 +756,61 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     })]);
     const inverted = await app.inject({ url: url + query.replace('to=2025-12-02', 'to=2025-12-01'), headers: { cookie } });
     expect(inverted.statusCode).toBe(400);
+  });
+
+  it('keeps a claimed exception and its activity through redelivery and recovery', async () => {
+    const { rows: [event] } = await mod.db.db().query<{ id: string }>(
+      `INSERT INTO outbox_events (tenant_id, event_type, payload, status, last_error)
+       VALUES ($1, 'shipment.status_changed', '{"data":{}}', 'DEAD', 'HTTP 503') RETURNING id`,
+      [tenantId],
+    );
+    const id = event!.id;
+    const activity = `/admin/api/exceptions/webhook/${id}/activity`;
+    const loginAs = async (alternate = false) => {
+      const login = await app.inject({ url: '/auth/login' });
+      const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+      if (alternate) {
+        const key = `sess:${cookie.split('=')[1]}`;
+        const session = JSON.parse((await mod.redis.redis().get(key))!);
+        await mod.redis.redis().set(key, JSON.stringify({ ...session, sub: 'second-admin', name: '第二位管理員' }), 'KEEPTTL');
+      }
+      const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+      return { cookie, 'x-csrf-token': me.json().csrf_token };
+    };
+    const [first, second] = await Promise.all([loginAs(), loginAs(true)]);
+    const post = (headers: typeof first, payload: object) => app.inject({ method: 'POST', url: activity, headers, payload });
+    expect((await app.inject({ url: activity })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'POST', url: activity, headers: { cookie: first.cookie }, payload: { action: 'claim' } })).statusCode).toBe(403);
+
+    const claims = await Promise.all([post(first, { action: 'claim' }), post(second, { action: 'claim' })]);
+    expect(claims.map((response) => response.statusCode).sort()).toEqual([200, 409]);
+    const [owner, other] = claims[0]!.statusCode === 200 ? [first, second] : [second, first];
+    expect((await post(owner, { action: 'claim' })).statusCode).toBe(200);
+    expect((await post(other, { action: 'release' })).statusCode).toBe(409);
+    expect((await post(owner, { action: 'note', note: '   ' })).statusCode).toBe(422);
+    expect((await post(owner, { action: 'note', note: '已通知上游' })).statusCode).toBe(200);
+    const findCase = async (assignment: string, headers = owner) => {
+      const response = await app.inject({ url: `/admin/api/exceptions?kind=webhook&assignment=${assignment}`, headers });
+      expect(response.statusCode).toBe(200);
+      return response.json().data.find((row: { id: string }) => row.id === id);
+    };
+    expect(await findCase('mine')).toMatchObject({ is_mine: true, case_state: 'open', last_error: 'HTTP 503' });
+    expect(await findCase('mine', other)).toBeUndefined();
+    expect(await findCase('unassigned')).toBeUndefined();
+
+    const retry = await app.inject({ method: 'POST', url: `/admin/api/outbox/${id}/redeliver?only_dead=true`, headers: owner });
+    expect(retry.statusCode).toBe(200);
+    expect(await findCase('mine')).toMatchObject({ case_state: 'pending', can_retry: false });
+    expect((await mod.dispatcher.dispatchBatch(10, async () => new Response(null, { status: 204 }))).sent).toBe(1);
+    expect(await findCase('mine')).toMatchObject({ case_state: 'recovered', last_error: 'HTTP 503' });
+
+    const history = (await app.inject({ url: activity, headers: owner })).json().data;
+    expect(history.map((entry: { action: string }) => entry.action)).toEqual(['retry', 'note', 'claim']);
+    expect(history[1].note).toBe('已通知上游');
+    expect((await post(owner, { action: 'release' })).statusCode).toBe(200);
+    expect(await findCase('mine')).toBeUndefined();
+    expect(await findCase('tracked', other)).toMatchObject({ owner_name: null, case_state: 'recovered' });
+    expect((await post(other, { action: 'claim' })).statusCode).toBe(409);
   });
 
   it('healthz', async () => {

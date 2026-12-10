@@ -9,6 +9,7 @@ import { ExceptionsPage } from './pages/Exceptions';
 import { LoginPage } from './pages/Login';
 import { NewShipmentPage, StoreSelectedPage } from './pages/NewShipment';
 import { OutboxPage } from './pages/Outbox';
+import { PublicTrackingPage } from './pages/PublicTracking';
 import { ShipmentDetailPage } from './pages/ShipmentDetail';
 import { ShipmentImportPage } from './pages/ShipmentImport';
 import { ShipmentsPage } from './pages/Shipments';
@@ -89,6 +90,7 @@ createRoot(document.getElementById('root')!).render(
     <BrowserRouter>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/track" element={<PublicTrackingPage />} />
         <Route element={<RequireLogin />}>
           <Route path="/" element={<DashboardPage />} />
           <Route path="/shipments" element={<ShipmentsPage />} />

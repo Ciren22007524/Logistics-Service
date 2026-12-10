@@ -15,6 +15,7 @@ import { checkMetricsAccess, renderMetrics } from '../metrics/endpoint.js';
 import { httpDuration, httpRequests } from '../metrics/registry.js';
 import { authRoutes } from './auth/routes.js';
 import { publicRoutes } from './callbacks/routes.js';
+import { registerPublicTracking } from './tracking-link.js';
 import { v1Routes } from './v1/routes.js';
 
 export async function buildApp(opts: { logger?: boolean } = {}): Promise<FastifyInstance> {
@@ -88,6 +89,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
   await app.register(v1Routes, { prefix: '/v1' });
   await app.register(adminRoutes, { prefix: '/admin/api' });
   await app.register(publicRoutes);
+  registerPublicTracking(app);
 
   // 由 API 直接提供建置好的後台（同源，不需 CORS，也不用另外開前端伺服器）
   const webDist = resolve(process.cwd(), c.WEB_DIST_DIR);
@@ -105,7 +107,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
         res.setHeader('cache-control', isHashed ? 'public, max-age=31536000, immutable' : 'no-cache');
       },
     });
-    const apiPrefixes = ['/v1/', '/admin/api/', '/auth/', '/callbacks/', '/cvs/', '/mock-carrier/', '/healthz', '/metrics'];
+    const apiPrefixes = ['/v1/', '/admin/api/', '/public/', '/auth/', '/callbacks/', '/cvs/', '/mock-carrier/', '/healthz', '/metrics'];
     const sendIndex = (reply: FastifyReply) =>
       reply.header('cache-control', 'no-cache').type('text/html; charset=utf-8').sendFile('index.html');
     app.get('/', (_req, reply) => sendIndex(reply));

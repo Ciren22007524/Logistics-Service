@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { STATUS_LABEL, api, type Shipment, type ShipmentStatus } from '../api';
 import { Badge, ErrorBox, Json, Loading, StatusBadge, Time, useAction, useAsync } from '../components/ui';
+import { TrackingLinkCard } from '../components/TrackingLinkCard';
 
 interface Detail {
   shipment: Shipment;
@@ -106,6 +107,7 @@ export function ShipmentDetailPage() {
       </div>
 
       {action.view}
+      <TrackingLinkCard key={s.id} shipmentId={s.id} />
       {s.last_error && (
         <div className="alert error">
           <b>最近錯誤（第 {s.attempt_count} 次嘗試）</b>

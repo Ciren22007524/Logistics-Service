@@ -938,6 +938,66 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     expect((await send({ mode: 'preview', csv: 'external_ref,recipient_name\nCSV-1,測試' })).statusCode).toBe(400);
   });
 
+  it('shares only customer tracking status and invalidates rotated, expired and revoked links', async () => {
+    const id = (await create('public-tracking-link')).json().id;
+    const path = `/admin/api/shipments/${id}/tracking-link`;
+    expect((await app.inject({ url: path })).statusCode).toBe(401);
+
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const issue = () => app.inject({ method: 'POST', url: path, headers });
+    const lookup = (token: string) => app.inject({ method: 'POST', url: '/public/tracking', payload: { token } });
+    expect((await app.inject({ method: 'POST', url: path, headers: { cookie } })).statusCode).toBe(403);
+    expect((await app.inject({ url: path, headers })).json()).toEqual({ active: false, expires_at: null });
+    expect((await lookup('malformed')).statusCode).toBe(404);
+
+    const first = await issue();
+    expect(first.statusCode).toBe(201);
+    expect(first.headers['cache-control']).toBe('no-store');
+    const link = new URL(first.json().url);
+    expect(link.pathname).toBe('/track');
+    expect(link.search).toBe('');
+    const token = link.hash.slice(1);
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(new Date(first.json().expires_at).getTime() - Date.now()).toBeGreaterThan(6 * 86400_000);
+    const stored = await mod.db.db().query('SELECT token_hash FROM public_tracking_links WHERE shipment_id = $1', [id]);
+    expect(stored.rows[0].token_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect((await app.inject({ url: path, headers })).json()).toEqual({ active: true, expires_at: first.json().expires_at });
+
+    const initial = await lookup(token);
+    expect(initial.statusCode).toBe(200);
+    expect(initial.headers['cache-control']).toBe('no-store');
+    expect(initial.json()).toEqual({ status: 'CREATED', updated_at: expect.any(String) });
+    await mod.submit.submitShipment(id);
+    expect((await lookup(token)).json()).toEqual({ status: 'LABEL_PENDING', updated_at: expect.any(String) });
+
+    const second = await issue();
+    const rotated = new URL(second.json().url).hash.slice(1);
+    expect(rotated).not.toBe(token);
+    expect((await lookup(token)).statusCode).toBe(404);
+    expect((await lookup(rotated)).statusCode).toBe(200);
+    await mod.db.db().query("UPDATE public_tracking_links SET expires_at = now() - interval '1 second' WHERE shipment_id = $1", [id]);
+    const expired = await lookup(rotated);
+    expect(expired.statusCode).toBe(404);
+    expect(expired.headers['cache-control']).toBe('no-store');
+    expect((await app.inject({ url: path, headers })).json()).toMatchObject({ active: false });
+
+    const fresh = new URL((await issue()).json().url).hash.slice(1);
+    expect((await app.inject({ method: 'DELETE', url: path, headers })).statusCode).toBe(204);
+    expect((await lookup(fresh)).statusCode).toBe(404);
+    expect((await app.inject({ url: path, headers })).json()).toEqual({ active: false, expires_at: null });
+    const audit = await mod.db.db().query(
+      "SELECT action, detail FROM audit_logs WHERE target_id = $1 AND action LIKE 'shipment.tracking_link_%' ORDER BY id",
+      [id],
+    );
+    expect(audit.rows.map((row) => row.action)).toEqual([
+      'shipment.tracking_link_issued', 'shipment.tracking_link_issued', 'shipment.tracking_link_issued', 'shipment.tracking_link_revoked',
+    ]);
+    expect(JSON.stringify(audit.rows)).not.toContain(fresh);
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

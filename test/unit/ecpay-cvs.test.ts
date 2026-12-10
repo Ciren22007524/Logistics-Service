@@ -16,6 +16,7 @@ const account: CarrierAccount = {
   credentials: { merchantId: '2000933', hashKey: 'XBERn1YOvpM9nfZc', hashIv: 'h1ONHk4P4yqbl5LK', mode: 'C2C' },
   is_sandbox: true,
   is_default: false,
+  intake_paused_at: null,
   sender_info: { name: '王測試', phone: '0911222333' },
 };
 

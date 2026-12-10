@@ -41,6 +41,7 @@ export interface CarrierAccount {
   credentials: Record<string, string>;
   is_sandbox: boolean;
   is_default: boolean;
+  intake_paused_at: Date | null;
   sender_info: SenderInfo;
 }
 

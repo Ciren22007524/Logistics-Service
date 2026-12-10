@@ -149,7 +149,9 @@ export function registerShipmentImport(app: FastifyInstance, actorOf: (req: Fast
           data.push({ ...summary, result: replayed ? 'existing' : 'created', shipment_id: shipment.id });
         }
       } catch (error) {
-        if (error instanceof HttpError && error.statusCode < 500) {
+        if (error instanceof HttpError && error.code === 'carrier_account_intake_paused') {
+          data.push({ ...summary, result: 'blocked', message: error.message });
+        } else if (error instanceof HttpError && error.statusCode < 500) {
           data.push({
             ...summary,
             result: error.statusCode === 409 ? 'conflict' : 'invalid',

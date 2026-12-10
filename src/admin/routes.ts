@@ -530,8 +530,34 @@ export async function adminRoutes(app: FastifyInstance) {
   app.get('/carriers', async () => ({ data: carrierList() }));
 
   app.get<{ Querystring: { tenant_id?: string } }>('/carrier-accounts', async (req) => ({
-    data: (await listCarrierAccounts(req.query.tenant_id || undefined)).map((a) => iso(a, ['created_at'])),
+    data: (await listCarrierAccounts(req.query.tenant_id || undefined)).map((a) => iso(a, ['created_at', 'intake_paused_at'])),
   }));
+
+  app.patch<{ Params: { id: string } }>('/carrier-accounts/:id/intake', async (req) => {
+    const id = parseOrThrow(z.string().uuid(), req.params.id);
+    const { accepting_new_shipments } = parseOrThrow(z.object({ accepting_new_shipments: z.boolean() }), req.body);
+    const paused = await tx(async (client) => {
+      const { rows: [account] } = await client.query<{ tenant_id: string; intake_paused_at: Date | null }>(
+        'SELECT tenant_id, intake_paused_at FROM carrier_accounts WHERE id = $1 FOR NO KEY UPDATE',
+        [id],
+      );
+      if (!account) throw notFound('carrier account');
+      if (accepting_new_shipments === (account.intake_paused_at === null)) return account.intake_paused_at;
+      const { rows: [updated] } = await client.query<{ intake_paused_at: Date | null }>(
+        `UPDATE carrier_accounts SET intake_paused_at = CASE WHEN $2::boolean THEN NULL ELSE clock_timestamp() END
+         WHERE id = $1 RETURNING intake_paused_at`,
+        [id, accepting_new_shipments],
+      );
+      await audit(client, {
+        tenant_id: account.tenant_id,
+        actor: actorOf(req).id,
+        action: accepting_new_shipments ? 'carrier_account.intake_resumed' : 'carrier_account.intake_paused',
+        target_id: id,
+      });
+      return updated!.intake_paused_at;
+    });
+    return { id, intake_paused_at: toTaipeiIso(paused) };
+  });
 
   app.post('/carrier-accounts', async (req, reply) => {
     const body = parseOrThrow(

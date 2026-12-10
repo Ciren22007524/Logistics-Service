@@ -5,7 +5,7 @@ import { Badge, ErrorBox, useAction, useAsync } from '../components/ui';
 import { encodeCsv } from '../csv';
 
 interface Tenant { id: string; name: string }
-interface Account { id: string; name: string; carrier_code: string }
+interface Account { id: string; name: string; carrier_code: string; intake_paused_at: string | null }
 interface Carrier { code: string; capabilities: { homeDelivery: boolean } }
 
 const STATUS = {
@@ -13,6 +13,7 @@ const STATUS = {
   created: '已建單',
   existing: '已匯入',
   conflict: '與已匯入資料不符',
+  blocked: '暫停接單',
   invalid: '資料有誤',
   error: '待確認',
   not_selected: '未選取',
@@ -62,6 +63,7 @@ export function ShipmentImportPage() {
   const validAccounts = accounts.data?.tenantId === tenantId
     ? accounts.data.data.filter((account) => homeCarriers.has(account.carrier_code))
     : [];
+  const account = validAccounts.find((candidate) => candidate.id === accountId);
   const busy = action.busy || reading;
 
   function resetReview() {
@@ -96,6 +98,7 @@ export function ShipmentImportPage() {
 
   const preview = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!account || account.intake_paused_at) return;
     resetReview();
     void action.run(async () => {
       const result = await api<ImportResponse>('/admin/api/shipments/import', {
@@ -176,14 +179,19 @@ export function ShipmentImportPage() {
             resetReview();
           }}>
             <option value="">{tenantId && !accounts.loading && !validAccounts.length ? '沒有可用的宅配帳號' : '選擇物流商帳號'}</option>
-            {validAccounts.map((account) => <option key={account.id} value={account.id}>{account.name}（{account.carrier_code}）</option>)}
+            {validAccounts.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.name}（{option.carrier_code}{option.intake_paused_at ? '・暫停接單' : ''}）
+              </option>
+            ))}
           </select>
+          {account?.intake_paused_at && <span className="muted">此帳號已暫停接單，請選擇其他帳號。</span>}
         </label>
         <label className="field">
           CSV 檔案
           <input type="file" accept=".csv,text/csv" disabled={busy} onChange={(event) => void loadFile(event)} />
         </label>
-        <button type="submit" disabled={busy || !csv || !tenantId || !validAccounts.some((account) => account.id === accountId)}>
+        <button type="submit" disabled={busy || !csv || !tenantId || !account || Boolean(account.intake_paused_at)}>
           預覽匯入
         </button>
       </form>
@@ -197,7 +205,7 @@ export function ShipmentImportPage() {
             ) : (
               <>
                 <span>選取 {selected.size} 筆，共 {rows.length} 筆資料</span>
-                <button className="primary" disabled={busy || selected.size === 0} onClick={() => void importSelected()}>
+                <button className="primary" disabled={busy || selected.size === 0 || !account || Boolean(account.intake_paused_at)} onClick={() => void importSelected()}>
                   確認匯入 {selected.size} 筆
                 </button>
               </>

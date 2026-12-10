@@ -1056,6 +1056,101 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     expect(rows.map((row) => row.external_ref)).toEqual(["'CORRECTION-EXTRA", '=CORRECTION-FIX', 'CORRECTION-OK']);
   });
 
+  it('pauses new orders across entry points while existing shipments continue', async () => {
+    const original = (await create('intake-original')).json().id;
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const url = `/admin/api/carrier-accounts/${mockAccountId}/intake`;
+    const toggle = (accepting_new_shipments: boolean) => app.inject({
+      method: 'PATCH', url, headers, payload: { accepting_new_shipments },
+    });
+    expect((await app.inject({ method: 'PATCH', url, headers: { cookie }, payload: { accepting_new_shipments: false } })).statusCode).toBe(403);
+
+    const pause = await toggle(false);
+    expect(pause.statusCode).toBe(200);
+    expect(pause.json()).toMatchObject({ id: mockAccountId, intake_paused_at: expect.any(String) });
+    expect((await toggle(false)).json()).toEqual(pause.json());
+    const accounts = await app.inject({ url: `/admin/api/carrier-accounts?tenant_id=${tenantId}`, headers });
+    expect(accounts.json().data).toEqual(expect.arrayContaining([expect.objectContaining(pause.json())]));
+
+    const defaultBlocked = await create('intake-default-blocked');
+    expect(defaultBlocked.statusCode).toBe(409);
+    expect(defaultBlocked.json().error).toMatchObject({ code: 'carrier_account_intake_paused', message: expect.stringContaining('暫停接單') });
+    const adminBlocked = await app.inject({
+      method: 'POST', url: '/admin/api/shipments', headers,
+      payload: { ...body({ carrier_account_id: mockAccountId }), tenant_id: tenantId, idempotency_key: 'intake-admin-blocked' },
+    });
+    expect(adminBlocked.statusCode).toBe(409);
+    expect(adminBlocked.json().error.code).toBe('carrier_account_intake_paused');
+    const csv = 'external_ref,recipient_name,recipient_phone,recipient_address\nINTAKE-CSV,測試,0912345678,台北市中正區測試路1號';
+    for (const mode of ['preview', 'import']) {
+      const blocked = await app.inject({
+        method: 'POST', url: '/admin/api/shipments/import', headers,
+        payload: { mode, tenant_id: tenantId, carrier_account_id: mockAccountId, csv, ...(mode === 'import' ? { rows: [1] } : {}) },
+      });
+      expect(blocked.statusCode).toBe(200);
+      expect(blocked.json().data).toEqual([{ row: 1, external_ref: 'INTAKE-CSV', result: 'blocked', message: expect.stringContaining('暫停接單') }]);
+    }
+    expect((await mod.db.db().query("SELECT 1 FROM shipments WHERE external_ref = 'INTAKE-CSV'")).rowCount).toBe(0);
+    const replay = await create('intake-original');
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().id).toBe(original);
+    expect(await mod.submit.submitShipment(original)).toBe('submitted');
+    const current = await shipmentRow(original);
+    expect((await sendMockCallback(current.tracking_number!, 'M10', new Date().toISOString())).statusCode).toBe(200);
+    await processPendingCallbacks();
+    expect((await shipmentRow(original)).status).toBe('PICKED_UP');
+
+    const alternative = await mod.db.tx((client) => mod.repo.createCarrierAccount({
+      tenant_id: tenantId, carrier_code: 'MOCK', name: '備用宅配', credentials: { callbackSecret },
+      is_sandbox: true, is_default: false, sender_info: { name: '測試', phone: '0912345678' },
+    }, client));
+    const alternate = await create('intake-alternative', body({ carrier_account_id: alternative }));
+    expect(alternate.statusCode).toBe(202);
+    expect((await shipmentRow(alternate.json().id)).carrier_account_id).toBe(alternative);
+
+    expect((await toggle(true)).json()).toEqual({ id: mockAccountId, intake_paused_at: null });
+    expect((await create('intake-default-blocked')).statusCode).toBe(202);
+    const audit = await mod.db.db().query(
+      "SELECT action, actor, created_at FROM audit_logs WHERE target_id = $1 ORDER BY id",
+      [mockAccountId],
+    );
+    expect(audit.rows).toEqual([
+      expect.objectContaining({ action: 'carrier_account.intake_paused', actor: 'admin:dev@localhost', created_at: expect.any(Date) }),
+      expect.objectContaining({ action: 'carrier_account.intake_resumed', actor: 'admin:dev@localhost', created_at: expect.any(Date) }),
+    ]);
+  });
+
+  it('rechecks the intake gate before inserting when a pause races a new order', async () => {
+    const blocker = await mod.db.db().connect();
+    let attempt: Promise<Awaited<ReturnType<typeof create>>> | undefined;
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('UPDATE carrier_accounts SET intake_paused_at = now() WHERE id = $1', [mockAccountId]);
+      // 預覽會讀到上一版未暫停的帳號，直到建單 transaction 取得鎖才看到暫停狀態。
+      attempt = Promise.resolve(create('intake-race'));
+      await expect.poll(async () => {
+        const { rows: [row] } = await mod.db.db().query<{ blocked: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT intake_paused_at FROM carrier_accounts%') AS blocked`,
+        );
+        return row?.blocked;
+      }, { timeout: 3000 }).toBe(true);
+      await blocker.query('COMMIT');
+      const result = await attempt;
+      expect(result.statusCode).toBe(409);
+      expect(result.json().error.code).toBe('carrier_account_intake_paused');
+      expect((await mod.db.db().query("SELECT 1 FROM shipments WHERE idempotency_key = 'intake-race'")).rowCount).toBe(0);
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+      await attempt;
+      await mod.db.db().query('UPDATE carrier_accounts SET intake_paused_at = NULL WHERE id = $1', [mockAccountId]);
+    }
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

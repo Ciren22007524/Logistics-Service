@@ -122,6 +122,7 @@ interface CarrierAccountDbRow {
   credentials_enc: Buffer;
   is_sandbox: boolean;
   is_default: boolean;
+  intake_paused_at: Date | null;
   sender_info: SenderInfo;
   created_at: Date;
 }
@@ -137,6 +138,7 @@ function decryptAccount(row: CarrierAccountDbRow): CarrierAccount {
     credentials: JSON.parse(secretBox().decrypt(row.credentials_enc)),
     is_sandbox: row.is_sandbox,
     is_default: row.is_default,
+    intake_paused_at: row.intake_paused_at,
     sender_info: row.sender_info,
   };
 }

@@ -13,6 +13,7 @@ interface Account {
   carrier_code: string;
   name: string;
   is_default: boolean;
+  intake_paused_at: string | null;
   is_sandbox: boolean;
 }
 interface Carrier {
@@ -90,7 +91,7 @@ export function NewShipmentPage() {
     if (!tenantId && tenants.data?.data[0]) setTenantId(tenants.data.data[0].id);
   }, [tenants.data, tenantId]);
 
-  const account = accounts.data?.data.find((a) => a.id === accountId);
+  const account = accounts.data?.data.find((a) => a.id === accountId && a.tenant_id === tenantId);
   const carrier = useMemo(() => carriers.data?.data.find((c) => c.code === account?.carrier_code), [carriers.data, account]);
 
   useEffect(() => {
@@ -130,6 +131,7 @@ export function NewShipmentPage() {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!account || account.intake_paused_at) return;
     let metadata: unknown = {};
     try {
       metadata = form.metadata.trim() ? JSON.parse(form.metadata) : {};
@@ -172,7 +174,7 @@ export function NewShipmentPage() {
           <h1>建立測試託運單</h1>
           <div className="sub">與上游 POST /v1/shipments 走同一套驗證與流程</div>
         </div>
-        <button className="primary" type="submit" disabled={action.busy || !accountId}>
+        <button className="primary" type="submit" disabled={action.busy || !account || Boolean(account.intake_paused_at)}>
           建立
         </button>
       </div>
@@ -204,10 +206,12 @@ export function NewShipmentPage() {
                 <option key={a.id} value={a.id}>
                   {a.name}（{a.carrier_code}
                   {a.is_default ? '・預設' : ''}
-                  {a.is_sandbox ? '・沙箱' : '・正式'}）
+                  {a.is_sandbox ? '・沙箱' : '・正式'}
+                  {a.intake_paused_at ? '・暫停接單' : ''}）
                 </option>
               ))}
             </select>
+            {account?.intake_paused_at && <span className="muted">此帳號已暫停接單，請選擇其他帳號。</span>}
           </label>
           <label className="field">
             服務類型
@@ -276,7 +280,7 @@ export function NewShipmentPage() {
                   <option key={s}>{s}</option>
                 ))}
               </select>
-              <button type="button" onClick={openStoreMap} disabled={!accountId || !subType || action.busy}>
+              <button type="button" onClick={openStoreMap} disabled={!account || Boolean(account.intake_paused_at) || !subType || action.busy}>
                 開啟門市地圖選店
               </button>
               {store ? (

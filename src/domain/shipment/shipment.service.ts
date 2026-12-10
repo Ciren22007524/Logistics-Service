@@ -4,7 +4,7 @@ import { carriers } from '../../carriers/carrier.registry.js';
 import { ValidationError as CarrierValidationError, toCarrierError } from '../../carriers/errors.js';
 import { config } from '../../config.js';
 import { sha256 } from '../../infra/crypto/secrets.js';
-import { db, tx } from '../../infra/db/pool.js';
+import { db, tx, type Queryable } from '../../infra/db/pool.js';
 import {
   audit,
   getCarrierAccount,
@@ -97,6 +97,9 @@ export async function prepareShipmentCreation(tenantId: string, idempotencyKey: 
 
   const { account, adapter } = await resolveAccount(tenantId, parsed.data);
   assertAccountAllowed(account);
+  if (account.intake_paused_at) {
+    return { kind: 'existing' as const, result: await replayOrRejectPaused(tenantId, idempotencyKey, requestHash) };
+  }
   const { errors, normalized } = validateForCarrier(parsed.data, adapter);
   // adapter 特定規則（例如綠界姓名長度）也在建單前先擋
   if (Object.keys(errors).length === 0 && adapter.validate) {
@@ -124,7 +127,15 @@ export async function createShipment(
   if (prepared.kind === 'existing') return prepared.result;
   const { account, normalized, requestHash } = prepared;
 
-  const inserted = await tx(async (c) => {
+  const result = await tx(async (c): Promise<CreateResult> => {
+    // 暫停接單與建單寫入以同一筆帳號列排序，避免驗證完成後仍寫入新單。
+    const { rows: [current] } = await c.query<{ intake_paused_at: Date | null }>(
+      'SELECT intake_paused_at FROM carrier_accounts WHERE id = $1 AND tenant_id = $2 FOR SHARE',
+      [account.id, tenantId],
+    );
+    if (!current) throw badRequest('carrier_account_id 不存在');
+    if (current.intake_paused_at) return replayOrRejectPaused(tenantId, idempotencyKey, requestHash, c);
+
     const r = await c.query<ShipmentRow>(
       `INSERT INTO shipments (
          tenant_id, carrier_account_id, carrier_code, service_type, external_ref, idempotency_key, request_hash,
@@ -153,30 +164,37 @@ export async function createShipment(
       ],
     );
     const row = r.rows[0];
-    if (!row) return null;
+    if (!row) {
+      const winner = await findByIdempotencyKey(tenantId, idempotencyKey, c);
+      if (!winner) throw new Error('idempotency race: row vanished');
+      return replay(winner, requestHash);
+    }
     const p = normalized.package;
     await c.query(
       'INSERT INTO packages (shipment_id, weight_g, length_cm, width_cm, height_cm, size_code) VALUES ($1,$2,$3,$4,$5,$6)',
       [row.id, p?.weight_g ?? null, p?.length_cm ?? null, p?.width_cm ?? null, p?.height_cm ?? null, p?.size_code ?? null],
     );
     await audit(c, { tenant_id: tenantId, actor: actor.id, action: 'shipment.create', target_id: row.id });
-    return row;
+    return { shipment: row, replayed: false };
   });
 
-  if (!inserted) {
-    // 併發：另一個請求先寫入了同一個 key
-    const winner = await findByIdempotencyKey(tenantId, idempotencyKey);
-    if (!winner) throw new Error('idempotency race: row vanished');
-    return replay(winner, requestHash);
-  }
-
   // commit 之後才排程；若排程失敗，poll-tracking 會把卡在 CREATED 的單補送
-  await enqueueSubmit(inserted.id).catch((err) => logger.error({ err, shipment_id: inserted.id }, 'enqueue submit failed'));
-  return { shipment: inserted, replayed: false };
+  if (!result.replayed) {
+    const shipmentId = result.shipment.id;
+    await enqueueSubmit(shipmentId).catch((err) => logger.error({ err, shipment_id: shipmentId }, 'enqueue submit failed'));
+  }
+  return result;
 }
 
-async function findByIdempotencyKey(tenantId: string, key: string): Promise<ShipmentRow | null> {
-  const r = await db().query<ShipmentRow>('SELECT * FROM shipments WHERE tenant_id = $1 AND idempotency_key = $2', [
+async function replayOrRejectPaused(tenantId: string, key: string, requestHash: string, q: Queryable = db()) {
+  // 暫停可能與前一筆同 key 的建單同時發生，先確認是否已成功建單。
+  const existing = await findByIdempotencyKey(tenantId, key, q);
+  if (existing) return replay(existing, requestHash);
+  throw new HttpError(409, 'carrier_account_intake_paused', '物流商帳號已暫停接單，請選擇其他帳號或等待恢復');
+}
+
+async function findByIdempotencyKey(tenantId: string, key: string, q: Queryable = db()): Promise<ShipmentRow | null> {
+  const r = await q.query<ShipmentRow>('SELECT * FROM shipments WHERE tenant_id = $1 AND idempotency_key = $2', [
     tenantId,
     key,
   ]);

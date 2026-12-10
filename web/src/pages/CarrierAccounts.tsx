@@ -9,6 +9,7 @@ interface Account {
   name: string;
   is_sandbox: boolean;
   is_default: boolean;
+  intake_paused_at: string | null;
   sender_info: { name: string; phone: string; address?: string };
   credential_keys: string[];
   created_at: string;
@@ -74,6 +75,19 @@ export function CarrierAccountsPage() {
     accounts.reload();
   };
 
+  const changeIntake = async (account: Account) => {
+    const accepting = account.intake_paused_at !== null;
+    await action.run(async () => {
+      const updated = await api<{ id: string; intake_paused_at: string | null }>(
+        `/admin/api/carrier-accounts/${account.id}/intake`,
+        { method: 'PATCH', json: { accepting_new_shipments: accepting } },
+      );
+      accounts.setData((current) => current && {
+        data: current.data.map((item) => item.id === updated.id ? { ...item, intake_paused_at: updated.intake_paused_at } : item),
+      });
+    }, accepting ? '已恢復接單' : '已暫停接單');
+  };
+
   return (
     <div className="stack">
       <div className="page-head">
@@ -83,6 +97,7 @@ export function CarrierAccountsPage() {
         </div>
       </div>
       <ErrorBox error={accounts.error} />
+      <div aria-live="polite">{action.view}</div>
 
       <div className="card">
         <h2>可用物流商</h2>
@@ -108,6 +123,7 @@ export function CarrierAccountsPage() {
                 <th>寄件人</th>
                 <th>金鑰欄位</th>
                 <th>建立</th>
+                <th>新單接收</th>
               </tr>
             </thead>
             <tbody>
@@ -129,6 +145,13 @@ export function CarrierAccountsPage() {
                   <td>
                     <Time value={a.created_at} />
                   </td>
+                  <td>
+                    <div><Badge tone={a.intake_paused_at ? 'warn' : 'ok'}>{a.intake_paused_at ? '暫停接單' : '正常接單'}</Badge></div>
+                    {a.intake_paused_at && <div className="muted"><Time value={a.intake_paused_at} /> 起</div>}
+                    <button className="small" disabled={action.busy} onClick={() => void changeIntake(a)}>
+                      {a.intake_paused_at ? '恢復接單' : '暫停接單'}
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -138,7 +161,6 @@ export function CarrierAccountsPage() {
 
       <form className="card stack" onSubmit={create}>
         <h2>新增帳號</h2>
-        {action.view}
         <div className="form-grid">
           <label className="field">
             租戶

@@ -45,7 +45,7 @@ const iso = <T extends object>(row: T, keys: (keyof T)[]) => {
   return out;
 };
 
-const validCallbackId = (id: string) => /^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n;
+const validBigintId = (id: string) => /^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n;
 
 const tenantOut = (t: Awaited<ReturnType<typeof listTenants>>[number]) => ({
   ...iso(t, ['created_at']),
@@ -318,6 +318,24 @@ export async function adminRoutes(app: FastifyInstance) {
     return { data: r.rows.map((o) => ({ ...iso(o, ['created_at', 'next_retry_at', 'sent_at']), envelope: webhookEnvelope(o) })) };
   });
 
+  app.get<{ Params: { id: string } }>('/outbox/:id/deliveries', async (req) => {
+    const { id } = req.params;
+    if (!validBigintId(id)) throw notFound('event');
+    const { before } = parseOrThrow(z.object({ before: z.string().refine(validBigintId).optional() }), req.query);
+    if (!(await db().query('SELECT 1 FROM outbox_events WHERE id = $1', [id])).rowCount) throw notFound('event');
+    const { rows } = await db().query(
+      `SELECT id, started_at, duration_ms, http_status, outcome, error_code
+       FROM webhook_deliveries
+       WHERE event_id = $1 AND ($2::bigint IS NULL OR id < $2)
+       ORDER BY id DESC LIMIT 21`,
+      [id, before ?? null],
+    );
+    return {
+      data: rows.slice(0, 20).map((row) => iso(row, ['started_at'])),
+      next_cursor: rows.length > 20 ? rows[19].id : null,
+    };
+  });
+
   /** 手動重送 webhook（DEAD 或 SENT 都可） */
   app.post<{ Params: { id: string } }>('/outbox/:id/redeliver', async (req) => {
     if (!/^\d+$/.test(req.params.id)) throw notFound('event');
@@ -343,7 +361,7 @@ export async function adminRoutes(app: FastifyInstance) {
 
   app.post<{ Params: { id: string } }>('/callbacks/:id/retry', async (req) => {
     const { id } = req.params;
-    if (!validCallbackId(id)) throw notFound('callback');
+    if (!validBigintId(id)) throw notFound('callback');
     const r = await db().query<{ tenant_id: string | null; can_retry: boolean }>(
       `SELECT a.tenant_id,
          (c.kind = 'TRACKING' AND c.verified IS TRUE AND c.processed_at IS NULL
@@ -366,7 +384,7 @@ export async function adminRoutes(app: FastifyInstance) {
 
   app.get<{ Querystring: { errors?: string; id?: string } }>('/callbacks', async (req) => {
     const { errors, id } = req.query;
-    if (id !== undefined && !validCallbackId(id)) throw notFound('callback');
+    if (id !== undefined && !validBigintId(id)) throw notFound('callback');
     const r = await db().query(
       `SELECT id, carrier_code, kind, carrier_account_id, shipment_id, verified, processed_at, error, received_at, body
        FROM carrier_callbacks WHERE ($1::boolean IS FALSE OR error IS NOT NULL) AND ($2::bigint IS NULL OR id = $2)

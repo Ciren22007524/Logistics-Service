@@ -649,6 +649,37 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     });
   });
 
+  it('retains webhook delivery history across manual redelivery of the same event', async () => {
+    const { rows: [event] } = await mod.db.db().query<{ id: string }>(
+      `INSERT INTO outbox_events (tenant_id, event_type, payload, attempt_count)
+       VALUES ($1, 'shipment.status_changed', '{"data":{}}', 6) RETURNING id`,
+      [tenantId],
+    );
+    const ids: string[] = [];
+    const respond = (status: number): typeof fetch => async (_url, init) => {
+      ids.push(new Headers(init?.headers).get('x-event-id')!);
+      return new Response(null, { status });
+    };
+    expect((await mod.dispatcher.dispatchBatch(10, respond(503))).dead).toBe(1);
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const url = `/admin/api/outbox/${event!.id}`;
+    expect((await app.inject({ url: url + '/deliveries' })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'POST', url: url + '/redeliver', headers })).statusCode).toBe(200);
+    expect((await mod.dispatcher.dispatchBatch(10, respond(204))).sent).toBe(1);
+    const history = await app.inject({ url: url + '/deliveries', headers });
+    expect(history.json()).toEqual({
+      data: [
+        expect.objectContaining({ outcome: 'sent', http_status: 204, duration_ms: expect.any(Number) }),
+        expect.objectContaining({ outcome: 'dead', http_status: 503, error_code: 'http_error' }),
+      ],
+      next_cursor: null,
+    });
+    expect(ids).toEqual([ `evt_${event!.id}`, `evt_${event!.id}` ]);
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

@@ -8,13 +8,16 @@ import { getTenant } from '../infra/db/repositories.js';
 import { badRequest, HttpError, notFound } from '../lib/errors.js';
 
 const MAX_ROWS = 100;
+const MAX_UPLOAD_BYTES = 128 * 1024;
+const MAX_CORRECTION_BYTES = 512 * 1024;
+const CORRECTION_COLUMNS = ['import_row', 'import_error', 'import_extra_fields'];
 const REQUIRED = ['external_ref', 'recipient_name', 'recipient_phone', 'recipient_address'];
 const OPTIONAL = ['recipient_zip', 'weight_g', 'items_summary'];
 
 const file = z.object({
   tenant_id: z.string().uuid(),
   carrier_account_id: z.string().uuid().transform((id) => id.toLowerCase()),
-  csv: z.string().min(1).max(128 * 1024),
+  csv: z.string().min(1).max(MAX_CORRECTION_BYTES),
 });
 const requestSchema = z.discriminatedUnion('mode', [
   file.extend({ mode: z.literal('preview') }),
@@ -30,7 +33,7 @@ function parseFile(csv: string) {
       skip_empty_lines: true,
       relax_column_count: true,
       to: MAX_ROWS + 2,
-      max_record_size: 8192,
+      max_record_size: 64 * 1024,
     });
   } catch (error) {
     if (!(error instanceof CsvError)) throw error;
@@ -40,27 +43,53 @@ function parseFile(csv: string) {
   if (!header || !rows.length) throw badRequest('CSV 必須包含欄名與至少一筆資料');
   if (rows.length > MAX_ROWS) throw badRequest(`每檔最多 ${MAX_ROWS} 筆託運單`);
   if (new Set(header).size !== header.length) throw badRequest('CSV 欄名不能重複');
+  const isCorrection = CORRECTION_COLUMNS.every((name) => header.includes(name));
+  const uploadLimit = isCorrection ? MAX_CORRECTION_BYTES : MAX_UPLOAD_BYTES;
+  if (Buffer.byteLength(csv, 'utf8') > uploadLimit) throw badRequest(`CSV 檔案大小上限為 ${uploadLimit / 1024} KB`);
+  const supported = [...REQUIRED, ...OPTIONAL, ...(isCorrection ? CORRECTION_COLUMNS : [])];
   const missing = REQUIRED.filter((name) => !header.includes(name));
-  const unknown = header.filter((name) => ![...REQUIRED, ...OPTIONAL].includes(name));
+  const unknown = header.filter((name) => !supported.includes(name));
   if (missing.length || unknown.length) {
     throw badRequest('CSV 欄名與宅配範本不符', {
       ...(missing.length ? { missing: `缺少欄位 ${missing.join(', ')}` } : {}),
       ...(unknown.length ? { unknown: `有 ${unknown.length} 個未支援的欄位，請使用宅配範本` } : {}),
     });
   }
-  const refIndex = header.indexOf('external_ref');
+  const columns = header.filter((name) => !CORRECTION_COLUMNS.includes(name));
+  const fieldIndexes = columns.map((name) => header.indexOf(name));
+  const originalRowIndex = header.indexOf('import_row');
+  const extraFieldsIndex = header.indexOf('import_extra_fields');
+  const decodeField = (value: string, column: string) => {
+    // 待修正檔以單引號保護公式、電話及郵遞區號的前導零。原有單引號會多補一個。
+    if (!isCorrection || !value.startsWith("'")) return value;
+    const unquoted = value.slice(1);
+    const hasLeadingZero = (column === 'recipient_phone' || column === 'recipient_zip') && /^0\d+$/.test(unquoted.trim());
+    return unquoted.startsWith("'") || /^[=+@-]/.test(unquoted.trimStart()) || hasLeadingZero ? unquoted : value;
+  };
+  const sourceRows = rows.map((cells, index) => {
+    const fields = fieldIndexes.map((col) => decodeField(cells[col] ?? '', header[col]!));
+    const requestedRow = Number(cells[originalRowIndex]);
+    const originalRow = isCorrection && Number.isSafeInteger(requestedRow) && requestedRow > 0 ? requestedRow : index + 1;
+    return {
+      cells,
+      fields,
+      originalRow,
+      values: Object.fromEntries(columns.map((name, col) => [name, fields[col]!.trim()])),
+      extraFields: cells.length > header.length ? JSON.stringify(cells.slice(header.length)) : (cells[extraFieldsIndex] ?? ''),
+    };
+  });
   const refCounts = new Map<string, number>();
-  for (const record of rows) {
-    const ref = record[refIndex]?.trim();
+  for (const { values } of sourceRows) {
+    const ref = values.external_ref;
     if (ref) refCounts.set(ref, (refCounts.get(ref) ?? 0) + 1);
   }
-  return rows.map((cells, index) => {
-    const values = Object.fromEntries(header.map((name, col) => [name, cells[col]?.trim() ?? '']));
+  const parsedRows = sourceRows.map(({ cells, fields, originalRow, values, extraFields }, index) => {
     const ref = values.external_ref!;
     const weight = values.weight_g ?? '';
     const errors: Record<string, string> = {};
     if (cells.length !== header.length) errors.row = '欄數與表頭不一致';
-    if (cells.some((cell) => cell.includes('\u0000'))) errors.row = '含有無法匯入的空字元';
+    if (isCorrection && extraFields.trim()) errors.import_extra_fields = '請將多出的資料移至正確欄位，再清空此欄';
+    if (fields.some((cell) => cell.includes('\u0000'))) errors.row = '含有無法匯入的空字元';
     if ((refCounts.get(ref) ?? 0) > 1) errors.external_ref = '本檔案的外部編號重複，請保留一筆後重試';
     if (weight && (!/^\d+$/.test(weight) || Number(weight) > 2147483647)) {
       errors.weight_g = '重量需為 0 至 2147483647 的整數公克';
@@ -68,6 +97,7 @@ function parseFile(csv: string) {
     return {
       row: index + 1,
       externalRef: ref,
+      correction: { original_row: originalRow, fields, extra_fields: extraFields },
       errors,
       body: {
         service_type: 'HOME_DELIVERY',
@@ -83,6 +113,7 @@ function parseFile(csv: string) {
       },
     };
   });
+  return { columns, rows: parsedRows };
 }
 
 export function registerShipmentImport(app: FastifyInstance, actorOf: (req: FastifyRequest) => Actor) {
@@ -90,7 +121,7 @@ export function registerShipmentImport(app: FastifyInstance, actorOf: (req: Fast
     const input = parseOrThrow(requestSchema, req.body);
     const tenant = await getTenant(input.tenant_id);
     if (!tenant) throw notFound('tenant');
-    const rows = parseFile(input.csv);
+    const { columns, rows } = parseFile(input.csv);
     const selected = input.mode === 'import' ? new Set(input.rows) : null;
     if (selected && [...selected].some((row) => row > rows.length)) throw badRequest('匯入列號超出檔案範圍');
     const data = [];
@@ -98,7 +129,7 @@ export function registerShipmentImport(app: FastifyInstance, actorOf: (req: Fast
     for (const line of rows) {
       const summary = { row: line.row, external_ref: line.externalRef };
       if (Object.keys(line.errors).length) {
-        data.push({ ...summary, result: 'invalid', errors: line.errors });
+        data.push({ ...summary, result: 'invalid', errors: line.errors, correction: line.correction });
         continue;
       }
       if (selected && !selected.has(line.row)) {
@@ -124,6 +155,7 @@ export function registerShipmentImport(app: FastifyInstance, actorOf: (req: Fast
             result: error.statusCode === 409 ? 'conflict' : 'invalid',
             message: error.statusCode === 409 ? '同一外部編號已用其他內容匯入' : error.message,
             errors: error.statusCode !== 409 ? error.details : undefined,
+            correction: line.correction,
           });
         } else {
           req.log.error({ tenant_id: tenant.id, row: line.row, error_type: error instanceof Error ? error.name : typeof error },
@@ -132,6 +164,6 @@ export function registerShipmentImport(app: FastifyInstance, actorOf: (req: Fast
         }
       }
     }
-    return reply.header('cache-control', 'no-store').send({ data });
+    return reply.header('cache-control', 'no-store').send({ columns, data });
   });
 }

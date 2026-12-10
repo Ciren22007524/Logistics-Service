@@ -998,6 +998,64 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     expect(JSON.stringify(audit.rows)).not.toContain(fresh);
   });
 
+  it('returns original error rows and accepts corrected CSV without creating duplicates', async () => {
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const columns = 'recipient_name,external_ref,recipient_phone,recipient_address';
+    const source = [
+      columns,
+      '王小明,CORRECTION-OK,0912345678,台北市中正區仁愛路1號',
+      '王小明,=CORRECTION-FIX,abcdefgh,"台北市中正區仁愛路1號, 2樓"',
+      "測試,'CORRECTION-EXTRA,0912345678,台北市中正區仁愛路1號,附註",
+    ].join('\r\n');
+    const run = async (csv: string, rows?: number[]) => {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/admin/api/shipments/import',
+        headers,
+        payload: {
+          csv, tenant_id: tenantId, carrier_account_id: mockAccountId,
+          ...(rows ? { mode: 'import', rows } : { mode: 'preview' }),
+        },
+      });
+      expect(response.statusCode).toBe(200);
+      return response.json();
+    };
+
+    const result = await run(source, [1, 2, 3]);
+    expect(result.columns).toEqual(columns.split(','));
+    expect(result.data[0].result).toBe('created');
+    expect(result.data[0].correction).toBeUndefined();
+    expect(result.data[1].correction).toEqual({
+      original_row: 2, fields: ['王小明', '=CORRECTION-FIX', 'abcdefgh', '台北市中正區仁愛路1號, 2樓'], extra_fields: '',
+    });
+    expect(result.data[2].correction).toMatchObject({ original_row: 3, extra_fields: '["附註"]' });
+
+    const correctionHeader = columns + ',import_row,import_error,import_extra_fields';
+    const withExtra = [correctionHeader,
+      "測試,''CORRECTION-EXTRA,0912345678,台北市中正區仁愛路1號,3,欄數不符,附註",
+    ].join('\r\n');
+    expect((await run(withExtra)).data[0]).toMatchObject({
+      result: 'invalid', correction: { original_row: 3, fields: ['測試', "'CORRECTION-EXTRA", '0912345678', '台北市中正區仁愛路1號'] },
+      errors: { import_extra_fields: expect.any(String) },
+    });
+
+    const corrected = [
+      correctionHeader,
+      "王小明,'=CORRECTION-FIX,'0912345678,台北市中正區仁愛路1號,2,舊錯誤說明,",
+      "測試,''CORRECTION-EXTRA,0912345678,台北市中正區仁愛路1號,3,舊錯誤說明,",
+    ].join('\r\n');
+    expect((await run(corrected)).data.map((row: { result: string }) => row.result)).toEqual(['ready', 'ready']);
+    expect((await run(corrected, [1, 2])).data.map((row: { result: string }) => row.result)).toEqual(['created', 'created']);
+    expect((await run(corrected, [1, 2])).data.map((row: { result: string }) => row.result)).toEqual(['existing', 'existing']);
+    const { rows } = await mod.db.db().query(
+      "SELECT external_ref FROM shipments WHERE external_ref LIKE '%CORRECTION-%' ORDER BY external_ref",
+    );
+    expect(rows.map((row) => row.external_ref)).toEqual(["'CORRECTION-EXTRA", '=CORRECTION-FIX', 'CORRECTION-OK']);
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

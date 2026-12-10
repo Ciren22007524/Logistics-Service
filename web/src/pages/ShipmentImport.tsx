@@ -25,6 +25,12 @@ interface Row {
   shipment_id?: string;
   message?: string;
   errors?: Record<string, string>;
+  correction?: { original_row: number; fields: string[]; extra_fields: string };
+}
+
+interface ImportResponse {
+  columns: string[];
+  data: Row[];
 }
 
 const TEMPLATE = encodeCsv([
@@ -36,6 +42,7 @@ export function ShipmentImportPage() {
   const [tenantId, setTenantId] = useState('');
   const [accountId, setAccountId] = useState('');
   const [csv, setCsv] = useState('');
+  const [columns, setColumns] = useState<string[]>([]);
   const [rows, setRows] = useState<Row[] | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [reading, setReading] = useState(false);
@@ -58,6 +65,7 @@ export function ShipmentImportPage() {
   const busy = action.busy || reading;
 
   function resetReview() {
+    setColumns([]);
     setRows(null);
     setSelected(new Set());
     setSubmitted(false);
@@ -70,8 +78,8 @@ export function ShipmentImportPage() {
     setCsv('');
     setFileError(null);
     if (!file) return;
-    if (file.size > 128 * 1024) {
-      setFileError('CSV 檔案大小上限為 128 KB');
+    if (file.size > 512 * 1024) {
+      setFileError('CSV 超過大小上限（一般 128 KB，待修正檔 512 KB）');
       return;
     }
     setReading(true);
@@ -90,18 +98,20 @@ export function ShipmentImportPage() {
     event.preventDefault();
     resetReview();
     void action.run(async () => {
-      const result = await api<{ data: Row[] }>('/admin/api/shipments/import', {
+      const result = await api<ImportResponse>('/admin/api/shipments/import', {
         method: 'POST', json: { mode: 'preview', tenant_id: tenantId, carrier_account_id: accountId, csv },
       });
+      setColumns(result.columns);
       setRows(result.data);
       setSelected(new Set(result.data.filter((row) => row.result === 'ready').map((row) => row.row)));
     });
   };
 
   const importSelected = () => action.run(async () => {
-    const result = await api<{ data: Row[] }>('/admin/api/shipments/import', {
+    const result = await api<ImportResponse>('/admin/api/shipments/import', {
       method: 'POST', json: { mode: 'import', tenant_id: tenantId, carrier_account_id: accountId, csv, rows: [...selected] },
     });
+    setColumns(result.columns);
     const previous = new Map(rows?.map((row) => [row.row, row]));
     setRows(result.data.map((row) => {
       const original = previous.get(row.row);
@@ -110,6 +120,31 @@ export function ShipmentImportPage() {
     setSubmitted(true);
     setSelected(new Set());
   });
+
+  const corrections = rows?.flatMap((row) => {
+    if (!row.correction) return [];
+    const notes = [row.message, ...Object.entries(row.errors ?? {}).map(([field, message]) => `${field}：${message}`)];
+    return [[
+      ...row.correction.fields.map((value, index) => {
+        const column = columns[index];
+        const hasLeadingZero = (column === 'recipient_phone' || column === 'recipient_zip') && /^0\d+$/.test(value.trim());
+        return value.startsWith("'") || hasLeadingZero ? `'${value}` : value;
+      }),
+      row.correction.original_row,
+      notes.filter(Boolean).join('；'),
+      row.correction.extra_fields,
+    ]];
+  }) ?? [];
+
+  function downloadCorrections() {
+    const content = encodeCsv([[...columns, 'import_row', 'import_error', 'import_extra_fields'], ...corrections]);
+    const url = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'home-delivery-corrections.csv';
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 
   return (
     <div className="stack">
@@ -166,6 +201,9 @@ export function ShipmentImportPage() {
                   確認匯入 {selected.size} 筆
                 </button>
               </>
+            )}
+            {corrections.length > 0 && (
+              <button disabled={busy} onClick={downloadCorrections}>下載待修正 CSV（{corrections.length} 筆）</button>
             )}
           </div>
           <div className="table-wrap">

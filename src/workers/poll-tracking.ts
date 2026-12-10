@@ -6,7 +6,7 @@ import { getCarrierAccount, getShipment } from '../infra/db/repositories.js';
 import { enqueueFetchLabel, enqueuePoll, enqueueSubmit } from '../infra/queue/queues.js';
 import { logger } from '../lib/logger.js';
 
-const POLLABLE = ['LABEL_PENDING', 'READY_TO_SHIP', 'PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_STORE', 'EXCEPTION', 'RETURNING'];
+export const POLLABLE = ['LABEL_PENDING', 'READY_TO_SHIP', 'PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_STORE', 'EXCEPTION', 'RETURNING'];
 
 /**
  * 排程掃描（每 1–2 小時）：

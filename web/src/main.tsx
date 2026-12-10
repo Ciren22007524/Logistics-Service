@@ -12,6 +12,7 @@ import { OutboxPage } from './pages/Outbox';
 import { ShipmentDetailPage } from './pages/ShipmentDetail';
 import { ShipmentsPage } from './pages/Shipments';
 import { TenantsPage } from './pages/Tenants';
+import { TrackingReconciliationPage } from './pages/TrackingReconciliation';
 import './styles.css';
 
 const MeContext = createContext<Me | null>(null);
@@ -52,6 +53,7 @@ function Layout({ me }: { me: Me }) {
           <NavLink to="/" end>總覽</NavLink>
           <NavLink to="/shipments">託運單</NavLink>
           <NavLink to="/exceptions">物流異常</NavLink>
+          <NavLink to="/tracking-reconciliation">追蹤差異</NavLink>
           <NavLink to="/shipments/new">建立測試單</NavLink>
           <NavLink to="/outbox">Webhook 事件</NavLink>
           <NavLink to="/carrier-callbacks">物流商回調</NavLink>
@@ -88,6 +90,7 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/" element={<DashboardPage />} />
           <Route path="/shipments" element={<ShipmentsPage />} />
           <Route path="/exceptions" element={<ExceptionsPage />} />
+          <Route path="/tracking-reconciliation" element={<TrackingReconciliationPage />} />
           <Route path="/shipments/new" element={<NewShipmentPage />} />
           <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
           <Route path="/store-selected" element={<StoreSelectedPage />} />

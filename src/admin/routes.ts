@@ -34,6 +34,7 @@ import { enqueueFetchLabelForce, requeueCallback } from '../infra/queue/queues.j
 import { HttpError, badRequest, notFound } from '../lib/errors.js';
 import { toTaipeiIso } from '../lib/time.js';
 import { webhookEnvelope, type OutboxRow } from '../outbox/outbox.js';
+import { registerTrackingReconciliation } from './tracking-reconciliation.js';
 
 const actorOf = (req: { admin?: { email: string | null; sub: string } }): Actor => ({
   id: `admin:${req.admin?.email ?? req.admin?.sub}`,
@@ -54,6 +55,7 @@ const tenantOut = (t: Awaited<ReturnType<typeof listTenants>>[number]) => ({
 
 export async function adminRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAdmin);
+  registerTrackingReconciliation(app);
 
   app.get('/dashboard', async () => {
     const [byStatus, outbox, callbacks, recentFailed] = await Promise.all([

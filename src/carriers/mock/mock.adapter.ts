@@ -54,7 +54,7 @@ export class MockAdapter implements CarrierAdapter {
     temperatures: ['NORMAL' as const, 'CHILLED' as const, 'FROZEN' as const],
     cancel: true,
     trackingCallback: true,
-    trackingPolling: false,
+    trackingPolling: true,
     storeMap: true,
   };
   readonly limits = {
@@ -136,8 +136,13 @@ export class MockAdapter implements CarrierAdapter {
     if (shipment.recipient.name.includes('不可取消')) throw new ValidationError('模擬：物流商拒絕取消');
   }
 
-  async queryTracking(_shipment: ShipmentRow, _account: CarrierAccount): Promise<CarrierTrackingEvent[]> {
-    return [];
+  async queryTracking(shipment: ShipmentRow, _account: CarrierAccount): Promise<CarrierTrackingEvent[]> {
+    const rawStatus = shipment.metadata.mock_poll_status;
+    const timestamp = shipment.metadata.mock_poll_occurred_at;
+    if (typeof rawStatus !== 'string' || typeof timestamp !== 'string') return [];
+    const occurredAt = new Date(timestamp);
+    if (!Number.isFinite(occurredAt.getTime())) return [];
+    return [{ rawStatus, status: this.mapStatus(rawStatus), occurredAt }];
   }
 
   parseCallback(req: RawCallback): ParsedCallback {

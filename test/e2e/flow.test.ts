@@ -680,6 +680,38 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     expect(ids).toEqual([ `evt_${event!.id}`, `evt_${event!.id}` ]);
   });
 
+  it('compares stale tracking without mutation and only advances through the polling worker', async () => {
+    const occurredAt = new Date(Date.now() - 3 * 3600_000).toISOString();
+    const id = (await create('tracking-reconciliation', body({
+      metadata: { mock_poll_status: 'M10', mock_poll_occurred_at: occurredAt },
+    }))).json().id;
+    await mod.submit.submitShipment(id);
+    await mod.label.fetchLabel(id);
+    await mod.db.db().query("UPDATE shipments SET updated_at = now() - interval '4 hours' WHERE id = $1", [id]);
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const root = '/admin/api/tracking-reconciliation';
+    expect((await app.inject({ url: root })).statusCode).toBe(401);
+    expect((await app.inject({ url: root, headers })).json().data).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id })]),
+    );
+    const compare = async () => (await app.inject({ method: 'POST', url: `${root}/${id}/compare`, headers })).json();
+    expect(await compare()).toMatchObject({
+      current_status: 'READY_TO_SHIP', carrier_status: 'PICKED_UP', result: 'advance', can_sync: true,
+    });
+    expect((await shipmentRow(id)).status).toBe('READY_TO_SHIP');
+    expect(await mod.repo.listTrackingEvents(id)).toHaveLength(0);
+    expect((await app.inject({ method: 'POST', url: `${root}/${id}/sync`, headers })).statusCode).toBe(200);
+    const queue = mod.queues.queue<{ shipmentId: string }>(mod.queues.QUEUE.pollTracking);
+    expect((await queue.getWaiting()).some((job) => job.data.shipmentId === id)).toBe(true);
+    const { pollShipment } = await import('../../src/workers/poll-tracking.js');
+    await pollShipment(id);
+    expect(await compare()).toMatchObject({ result: 'match', can_sync: false });
+    expect(await mod.repo.listTrackingEvents(id)).toHaveLength(1);
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

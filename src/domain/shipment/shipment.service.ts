@@ -83,6 +83,19 @@ export interface CreateResult {
   replayed: boolean;
 }
 
+export function validateShipmentForAccount(input: CreateShipmentRequest, account: CarrierAccount, adapter: CarrierAdapter) {
+  const { errors, normalized } = validateForCarrier(input, adapter);
+  // adapter 特定規則（例如綠界姓名長度）也在建單前先擋
+  if (Object.keys(errors).length === 0 && adapter.validate) {
+    Object.assign(
+      errors,
+      adapter.validate(toCarrierInput('00000000-0000-0000-0000-000000000000', normalized, account.sender_info, '')),
+    );
+  }
+  if (Object.keys(errors).length) throw new HttpError(422, 'validation_failed', '資料未通過物流商規則', errors);
+  return normalized;
+}
+
 /** 預覽與實際建單共用驗證。這一步只讀取資料，不建立託運單或排程。 */
 export async function prepareShipmentCreation(tenantId: string, idempotencyKey: string, body: unknown) {
   if (!idempotencyKey || idempotencyKey.length > 200) throw badRequest('缺少或過長的 Idempotency-Key header');
@@ -100,15 +113,7 @@ export async function prepareShipmentCreation(tenantId: string, idempotencyKey: 
   if (account.intake_paused_at) {
     return { kind: 'existing' as const, result: await replayOrRejectPaused(tenantId, idempotencyKey, requestHash) };
   }
-  const { errors, normalized } = validateForCarrier(parsed.data, adapter);
-  // adapter 特定規則（例如綠界姓名長度）也在建單前先擋
-  if (Object.keys(errors).length === 0 && adapter.validate) {
-    Object.assign(
-      errors,
-      adapter.validate(toCarrierInput('00000000-0000-0000-0000-000000000000', normalized, account.sender_info, '')),
-    );
-  }
-  if (Object.keys(errors).length) throw new HttpError(422, 'validation_failed', '資料未通過物流商規則', errors);
+  const normalized = validateShipmentForAccount(parsed.data, account, adapter);
 
   return { kind: 'ready' as const, account, normalized, requestHash };
 }

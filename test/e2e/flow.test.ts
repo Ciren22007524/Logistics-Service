@@ -1223,6 +1223,82 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     expect(audit.rowCount).toBe(1);
   });
 
+  it('edits unsent shipment details and serializes draft edits against carrier submission', async () => {
+    const payload = body({ external_ref: 'DRAFT-EDITS' });
+    const id = (await create('draft-edits', payload)).json().id;
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const admin = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const detail = `/admin/api/shipments/${id}`;
+    const edit = (revision: number, updates: Record<string, unknown>, target = id) =>
+      app.inject({ method: 'PATCH', url: `/admin/api/shipments/${target}/draft`, headers: admin, payload: { revision, ...updates } });
+    expect((await app.inject({ method: 'PATCH', url: detail + '/draft', headers: { cookie }, payload: { revision: 0, weight_g: 2500 } })).statusCode).toBe(403);
+    expect((await app.inject({ url: detail, headers: admin })).json().draft_edit).toEqual({ allowed: true, revision: 0 });
+    expect((await edit(0, { phone: 'abcdefgh', address: '無縣市', weight_g: 2500 })).statusCode).toBe(422);
+    expect((await mod.repo.getPackage(id))?.weight_g).toBe(1200);
+    const saved = await edit(0, { phone: '0987-654-321', address: '100台北市中正區測試路10號', weight_g: 2500 });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toMatchObject({
+      revision: 1, weight_g: 2500,
+      shipment: { recipient: { phone: '0987654321', zip: '100', address: '台北市中正區測試路10號' } },
+    });
+    expect(await mod.repo.getPackage(id)).toMatchObject({ weight_g: 2500, length_cm: 30, width_cm: 20, height_cm: 10 });
+    expect((await edit(0, { weight_g: 3000 })).json().error.code).toBe('shipment_draft_changed');
+    expect((await edit(1, { weight_g: 2500 })).json().revision).toBe(1);
+    const replayed = await create('draft-edits', payload);
+    expect(replayed.statusCode).toBe(200);
+    expect(replayed.headers['idempotent-replayed']).toBe('true');
+    expect(replayed.json()).toMatchObject({ id });
+    const upstream = await app.inject({ url: `/v1/shipments/${id}`, headers: headers() });
+    expect(upstream.json()).toMatchObject({ recipient: { phone: '0987654321' } });
+
+    const { carriers, CarrierRegistry, setCarrierRegistry } = await import('../../src/carriers/carrier.registry.js');
+    const previousRegistry = carriers();
+    const adapter = new mod.mock.MockAdapter('http://localhost:4310');
+    const createAtCarrier = adapter.createShipment.bind(adapter);
+    let release: () => void = () => undefined;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const sentToCarrier = vi.spyOn(adapter, 'createShipment').mockImplementation(async (input, account) => {
+      await waiting;
+      return createAtCarrier(input, account);
+    });
+    setCarrierRegistry(new CarrierRegistry().register(adapter));
+    const submission = mod.submit.submitShipment(id);
+    try {
+      await expect.poll(() => sentToCarrier.mock.calls.length).toBe(1);
+      expect(sentToCarrier.mock.calls[0]?.[0]).toMatchObject({
+        recipient: { phone: '0987654321', address: '台北市中正區測試路10號' },
+        package: { weight_g: 2500 },
+      });
+      const locked = await edit(1, { weight_g: 3500 });
+      expect(locked.statusCode).toBe(409);
+      expect(locked.json().error.code).toBe('shipment_draft_locked');
+    } finally {
+      release();
+      try {
+        await submission;
+      } finally {
+        setCarrierRegistry(previousRegistry);
+      }
+    }
+    expect(await submission).toBe('submitted');
+    expect((await app.inject({ url: detail, headers: admin })).json().draft_edit).toEqual({ allowed: false, revision: 1 });
+    const { rows } = await mod.db.db().query(
+      "SELECT detail FROM audit_logs WHERE action = 'shipment.draft_edited' AND target_id = $1",
+      [id],
+    );
+    expect(rows).toEqual([{ detail: { fields: ['recipient.phone', 'recipient.address', 'recipient.zip', 'package.weight_g'] } }]);
+
+    const failed = (await create('draft-already-attempted', body({
+      recipient: { name: '驗證失敗', phone: '0912345678', address: '台北市中正區1號' },
+    }))).json().id;
+    expect(await mod.submit.submitShipment(failed)).toBe('failed');
+    expect((await app.inject({ method: 'POST', url: `/admin/api/shipments/${failed}/retry`, headers: admin })).statusCode).toBe(200);
+    expect((await shipmentRow(failed)).attempt_count).toBe(0);
+    expect((await edit(0, { weight_g: 900 }, failed)).json().error.code).toBe('shipment_draft_locked');
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

@@ -66,6 +66,8 @@ export interface ShipmentRow {
   external_ref: string;
   idempotency_key: string;
   request_hash: string | null;
+  submission_started: boolean;
+  draft_revision: number;
   status: ShipmentStatus;
   tracking_number: string | null;
   carrier_shipment_id: string | null;

@@ -2,9 +2,10 @@ import { carriers } from '../carriers/carrier.registry.js';
 import { toCarrierError } from '../carriers/errors.js';
 import { config } from '../config.js';
 import { assertAccountAllowed, callbackUrlFor, transition, withShipmentLock } from '../domain/shipment/shipment.service.js';
+import type { ShipmentRow } from '../domain/shipment/types.js';
 import { toCarrierInput } from '../domain/shipment/validation.js';
 import { db, tx } from '../infra/db/pool.js';
-import { getCarrierAccount, getPackage, getShipment, lockShipment } from '../infra/db/repositories.js';
+import { getCarrierAccount, getPackage, lockShipment } from '../infra/db/repositories.js';
 import { enqueueFetchLabel, enqueueSubmit } from '../infra/queue/queues.js';
 import { alert } from '../lib/alert.js';
 import { HttpError } from '../lib/errors.js';
@@ -39,7 +40,17 @@ export async function submitShipment(shipmentId: string): Promise<SubmitOutcome>
 const lastCarrier = new Map<string, string>();
 
 async function doSubmit(shipmentId: string): Promise<SubmitOutcome> {
-  const s = await getShipment(shipmentId);
+  const s = await tx(async (client) => {
+    const shipment = await lockShipment(client, shipmentId);
+    if (!shipment || shipment.status !== 'CREATED' || shipment.tracking_number) return shipment;
+    // 與草稿編輯使用同一筆資料庫列鎖，先封存可編輯狀態，再交給物流商。
+    const { rows } = await client.query<ShipmentRow>(
+      `UPDATE shipments SET attempt_count = attempt_count + 1, submission_started = TRUE, updated_at = now()
+       WHERE id = $1 RETURNING *`,
+      [shipment.id],
+    );
+    return rows[0]!;
+  });
   if (s) lastCarrier.set(shipmentId, s.carrier_code);
   if (!s || s.status !== 'CREATED') return 'skipped';
 
@@ -56,8 +67,7 @@ async function doSubmit(shipmentId: string): Promise<SubmitOutcome> {
   const account = await getCarrierAccount(s.carrier_account_id);
   if (!account) throw new Error(`carrier account ${s.carrier_account_id} missing`);
 
-  const attempt = s.attempt_count + 1;
-  await db().query('UPDATE shipments SET attempt_count = $2, updated_at = now() WHERE id = $1', [s.id, attempt]);
+  const attempt = s.attempt_count;
 
   try {
     assertAccountAllowed(account);

@@ -7,6 +7,7 @@ import { carriers } from '../carriers/carrier.registry.js';
 import { MOCK_STATUS_CODES, buildMockCallback } from '../carriers/mock/mock.adapter.js';
 import { config } from '../config.js';
 import { createStoreMapSession } from '../domain/cvs/store-map.js';
+import { canEditShipmentDraft, editDraftSchema, editShipmentDraft } from '../domain/shipment/draft.js';
 import { labelSignedUrl, mergeLabels } from '../domain/shipment/labels.js';
 import { serializeShipment, serializeTrackingEvent } from '../domain/shipment/serialize.js';
 import { cancelShipment, createShipment, retryShipment, type Actor } from '../domain/shipment/shipment.service.js';
@@ -289,6 +290,7 @@ export async function adminRoutes(app: FastifyInstance) {
       idempotency_key: s.idempotency_key,
       carrier_payload: s.carrier_payload,
       package: pkg,
+      draft_edit: { allowed: canEditShipmentDraft(s), revision: s.draft_revision },
       allowed_next: allowedNext(s.status),
       capabilities: adapter?.capabilities ?? null,
       tracking_events: events.map((e) => ({ ...serializeTrackingEvent(e), raw_payload: e.raw_payload })),
@@ -314,6 +316,13 @@ export async function adminRoutes(app: FastifyInstance) {
       actorOf(req),
     );
     return reply.code(replayed ? 200 : 202).send(serializeShipment(shipment));
+  });
+
+  app.patch<{ Params: { id: string } }>('/shipments/:id/draft', async (req) => {
+    const id = parseOrThrow(z.string().uuid(), req.params.id);
+    const patch = parseOrThrow(editDraftSchema, req.body);
+    const { shipment, weight_g } = await editShipmentDraft(id, patch, actorOf(req));
+    return { shipment: serializeShipment(shipment), revision: shipment.draft_revision, weight_g };
   });
 
   app.post<{ Params: { id: string } }>('/shipments/:id/cancel', async (req) =>

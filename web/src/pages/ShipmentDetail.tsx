@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { STATUS_LABEL, api, type Shipment, type ShipmentStatus } from '../api';
 import { Badge, ErrorBox, Json, Loading, StatusBadge, Time, useAction, useAsync } from '../components/ui';
 import { TrackingLinkCard } from '../components/TrackingLinkCard';
+import { ShipmentDraftEditor } from '../components/ShipmentDraftEditor';
 
 interface Detail {
   shipment: Shipment;
@@ -10,6 +11,7 @@ interface Detail {
   idempotency_key: string;
   carrier_payload: Record<string, unknown> | null;
   package: Record<string, number | string | null> | null;
+  draft_edit: { allowed: boolean; revision: number };
   allowed_next: ShipmentStatus[];
   capabilities: { cancel: boolean } | null;
   tracking_events: {
@@ -110,6 +112,13 @@ export function ShipmentDetailPage() {
       </div>
 
       {action.view}
+      {data.draft_edit.allowed && (
+        <ShipmentDraftEditor key={`${s.id}:${data.draft_edit.revision}`} shipment={s} revision={data.draft_edit.revision}
+          weight={typeof data.package?.weight_g === 'number' ? data.package.weight_g : null} onSaved={() => {
+            action.setMessage({ tone: 'ok', text: '已儲存託運資料' });
+            reload();
+          }} />
+      )}
       <TrackingLinkCard key={s.id} shipmentId={s.id} />
       {s.last_error && (
         <div className="alert error">

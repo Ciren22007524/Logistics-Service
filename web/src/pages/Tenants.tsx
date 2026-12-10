@@ -10,6 +10,16 @@ interface Tenant {
   store_map_return_origins: string[];
   created_at: string;
 }
+interface TestDelivery {
+  event_id: string;
+  delivered: boolean;
+  started_at: string;
+  duration_ms: number;
+  http_status: number | null;
+  error_code: 'http_error' | 'timeout' | 'network_error' | null;
+}
+const TEST_ERRORS = { http_error: '接收端回傳錯誤', timeout: '連線逾時', network_error: '連線失敗' };
+
 interface ApiKey {
   id: string;
   key_prefix: string;
@@ -86,6 +96,7 @@ function TenantCard({
 }) {
   const keys = useAsync(() => api<{ data: ApiKey[] }>(`/admin/api/tenants/${tenant.id}/api-keys`), [tenant.id]);
   const action = useAction();
+  const [testResult, setTestResult] = useState<TestDelivery | null>(null);
   const [editing, setEditing] = useState(false);
   const [webhook, setWebhook] = useState(tenant.webhook_url ?? '');
   const [origins, setOrigins] = useState(tenant.store_map_return_origins.join('\n'));
@@ -106,10 +117,20 @@ function TenantCard({
       )
       .then((ok) => {
         if (ok) {
+          setTestResult(null);
           setEditing(false);
           onChanged();
         }
       });
+
+  const testWebhook = async () => {
+    if (!confirm(`向「${tenant.name}」已儲存的接收端送出一筆 webhook.test 事件？`)) return;
+    setTestResult(null);
+    await action.run(async () => {
+      const result = await api<TestDelivery>(`/admin/api/tenants/${tenant.id}/webhook-test`, { method: 'POST', json: {} });
+      setTestResult(result);
+    });
+  };
 
   return (
     <div className="card stack">
@@ -117,6 +138,9 @@ function TenantCard({
         <h2 style={{ margin: 0 }}>{tenant.name}</h2>
         <span className="mono muted">{tenant.id}</span>
         <span className="spacer" />
+        <button className="small" disabled={action.busy || editing || !tenant.webhook_url} onClick={() => void testWebhook()}>
+          測試 Webhook
+        </button>
         <button className="small" onClick={() => setEditing(!editing)}>
           {editing ? '取消' : '編輯'}
         </button>
@@ -136,6 +160,15 @@ function TenantCard({
         </button>
       </div>
       {action.view}
+      {testResult && (
+        <div className={`alert ${testResult.delivered ? 'ok' : 'error'}`} role="status">
+          <div>
+            {testResult.delivered ? '測試投遞成功' : testResult.error_code && TEST_ERRORS[testResult.error_code]}
+            {testResult.http_status !== null && ` · HTTP ${testResult.http_status}`} · {testResult.duration_ms} ms
+          </div>
+          <div><span className="mono">{testResult.event_id}</span> · <Time value={testResult.started_at} /></div>
+        </div>
+      )}
       {editing ? (
         <div className="form-grid">
           <label className="field" style={{ gridColumn: 'span 2' }}>

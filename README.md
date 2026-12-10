@@ -145,6 +145,8 @@ const ok = crypto.createHmac('sha256', secret).update(rawBody).digest('hex') ===
 
 `POST /callbacks/{carrier_code}/{carrier_account_id}`（建單時自動帶給物流商；也接受規格的 `/callbacks/{carrier_code}`）：原文寫入 `carrier_callbacks` → 驗簽 → 進佇列 → 依物流商格式立即回應（綠界 `1|OK`）。物流商必須連得到 `PUBLIC_BASE_URL`；本機測真實回調需 ngrok／cloudflared。
 
+後台「租戶與 API Key」可向已儲存的網址送出一次簽名的 `webhook.test`，測試結果會顯示 HTTP 狀態和耗時。接收端可辨識 `webhook.test` 與 `evt_test_` 開頭的事件 ID，驗簽後回傳 2xx。測試只送出 `data.test = true`，不會進入正式事件的重試佇列。
+
 ## 狀態機
 
 `CREATED → LABEL_PENDING（已取號）→ READY_TO_SHIP（標籤已存）→ PICKED_UP → IN_TRANSIT → OUT_FOR_DELIVERY（宅配）／ARRIVED_AT_STORE（超商）→ DELIVERED`，例外 `EXCEPTION`、`RETURNING → RETURNED`，終態 `DELIVERED`／`RETURNED`／`CANCELLED`／`FAILED`。

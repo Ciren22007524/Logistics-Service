@@ -4,7 +4,7 @@
  *   TEST_REDIS_URL=redis://127.0.0.1:26379/15
  * 未設定時整個檔案跳過。S3 以記憶體替身取代。
  */
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { Worker } from 'bullmq';
 import type { FastifyInstance } from 'fastify';
@@ -845,6 +845,49 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     expect(await run('queue')).toEqual(['queued', 'skipped', 'skipped']);
     expect(await run('queue')).toEqual(['skipped', 'skipped', 'skipped']);
     expect((await shipmentRow(failed)).status).toBe('CREATED');
+  });
+
+  it('sends a signed tenant webhook test without creating a shipment event', async () => {
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const url = `/admin/api/tenants/${tenantId}/webhook-test`;
+    const countOutbox = async () => (await mod.db.db().query('SELECT count(*) FROM outbox_events')).rows[0].count;
+    const before = await countOutbox();
+    const sender = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', sender);
+    try {
+      expect((await app.inject({ method: 'POST', url, headers: { cookie } })).statusCode).toBe(403);
+      const result = await app.inject({ method: 'POST', url, headers });
+      expect(result.statusCode).toBe(200);
+      expect(result.json()).toMatchObject({ delivered: true, http_status: 204, duration_ms: expect.any(Number) });
+      const [target, request] = sender.mock.calls[0]!;
+      expect(target).toBe('https://upstream.test/hook');
+      expect(request?.redirect).toBe('manual');
+      const wire = new Headers(request?.headers);
+      const body = String(request?.body);
+      expect(wire.get('x-signature')).toBe(createHmac('sha256', webhookSecret).update(body).digest('hex'));
+      expect(wire.get('x-event-id')).toBe(result.json().event_id);
+      expect(wire.get('x-event-type')).toBe('webhook.test');
+      expect(JSON.parse(body)).toMatchObject({ id: result.json().event_id, type: 'webhook.test', data: { test: true } });
+      expect((await app.inject({ method: 'POST', url, headers })).statusCode).toBe(429);
+      expect(sender).toHaveBeenCalledTimes(1);
+
+      await mod.redis.redis().del(`webhook-test:${tenantId}`);
+      sender.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://otherwise.test/' } }));
+      const redirected = await app.inject({ method: 'POST', url, headers });
+      expect(redirected.json()).toMatchObject({ delivered: false, http_status: 302, error_code: 'http_error' });
+      expect(sender).toHaveBeenCalledTimes(2);
+      expect(await countOutbox()).toBe(before);
+      const { rows } = await mod.db.db().query(
+        "SELECT detail FROM audit_logs WHERE target_id = $1 AND action = 'tenant.webhook_test' ORDER BY id",
+        [tenantId],
+      );
+      expect(rows.map((row) => row.detail.http_status)).toEqual([204, 302]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('healthz', async () => {

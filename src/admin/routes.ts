@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { requireAdmin } from '../api/auth/session.js';
@@ -22,6 +23,7 @@ import {
   getCarrierAccount,
   getPackage,
   getShipment,
+  getTenant,
   listApiKeys,
   listCarrierAccounts,
   listShipments,
@@ -30,9 +32,11 @@ import {
   revokeApiKey,
   updateTenant,
 } from '../infra/db/repositories.js';
+import { redis } from '../infra/redis.js';
 import { enqueueFetchLabelForce, requeueCallback } from '../infra/queue/queues.js';
 import { HttpError, badRequest, notFound } from '../lib/errors.js';
 import { toTaipeiIso } from '../lib/time.js';
+import { deliverWebhook } from '../outbox/deliver.js';
 import { redeliverWebhook } from '../outbox/redeliver.js';
 import { webhookEnvelope, type OutboxRow } from '../outbox/outbox.js';
 import { registerTrackingReconciliation } from './tracking-reconciliation.js';
@@ -445,6 +449,34 @@ export async function adminRoutes(app: FastifyInstance) {
   });
 
   // ---------------- tenants / api keys ----------------
+
+  app.post<{ Params: { id: string } }>('/tenants/:id/webhook-test', async (req) => {
+    const id = parseOrThrow(z.string().uuid(), req.params.id);
+    const tenant = await getTenant(id);
+    if (!tenant) throw notFound('tenant');
+    if (!tenant.webhook_url) throw new HttpError(409, 'webhook_not_configured', '請先儲存 Webhook 網址');
+    if (!/^https?:\/\//i.test(tenant.webhook_url)) throw badRequest('Webhook 測試只支援 HTTP 或 HTTPS 網址');
+    if (!(await redis().set(`webhook-test:${tenant.id}`, '1', 'EX', 30, 'NX'))) {
+      throw new HttpError(429, 'webhook_test_rate_limited', '同一租戶請間隔 30 秒再測試');
+    }
+    const envelope = {
+      id: `evt_test_${randomUUID()}`,
+      type: 'webhook.test',
+      created_at: toTaipeiIso(new Date()),
+      data: { test: true },
+    };
+    const delivery = await deliverWebhook(tenant.webhook_url, tenant.webhook_secret, envelope);
+    const result = {
+      event_id: envelope.id,
+      delivered: delivery.errorCode === null,
+      started_at: toTaipeiIso(delivery.startedAt),
+      duration_ms: delivery.durationMs,
+      http_status: delivery.httpStatus,
+      error_code: delivery.errorCode,
+    };
+    await audit(db(), { tenant_id: tenant.id, actor: actorOf(req).id, action: 'tenant.webhook_test', target_id: tenant.id, detail: result });
+    return result;
+  });
 
   const tenantBody = z.object({
     name: z.string().trim().min(1).max(100),

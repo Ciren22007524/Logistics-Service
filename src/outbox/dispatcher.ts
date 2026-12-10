@@ -1,15 +1,12 @@
 import { config } from '../config.js';
-import { hmacSha256 } from '../infra/crypto/secrets.js';
 import { tx } from '../infra/db/pool.js';
 import { alert } from '../lib/alert.js';
 import { logger } from '../lib/logger.js';
 import { webhookDeliveries } from '../metrics/registry.js';
+import { deliverWebhook } from './deliver.js';
 import { nextRetryDelaySeconds, webhookEnvelope, type OutboxRow } from './outbox.js';
 
-/** 上游驗簽：X-Signature = hex(HMAC-SHA256(raw body, webhook_secret)) */
-export function signWebhook(secret: string, body: string): string {
-  return hmacSha256(secret, body);
-}
+export { signWebhook } from './deliver.js';
 
 interface DispatchRow extends OutboxRow {
   webhook_url: string | null;
@@ -40,8 +37,6 @@ export async function dispatchBatch(limit = 20, fetchImpl: typeof fetch = fetch)
       [limit],
     );
     for (const row of r.rows) {
-      const startedAt = new Date();
-      const started = performance.now();
       if (!row.webhook_url) {
         await c.query(
           `UPDATE outbox_events SET status = 'SENT', sent_at = now(), last_error = 'skipped: tenant has no webhook_url' WHERE id = $1`,
@@ -50,52 +45,22 @@ export async function dispatchBatch(limit = 20, fetchImpl: typeof fetch = fetch)
         await c.query(
           `INSERT INTO webhook_deliveries (event_id, started_at, duration_ms, outcome, error_code)
            VALUES ($1, $2, 0, 'skipped', 'no_webhook_url')`,
-          [row.id, startedAt],
+          [row.id, new Date()],
         );
         stats.skipped++;
         webhookDeliveries.inc({ outcome: 'skipped' });
         continue;
       }
-      const body = JSON.stringify(webhookEnvelope(row));
-      const timestamp = String(Math.floor(Date.now() / 1000));
-      let error: string | null = null;
-      let errorCode: string | null = null;
-      let httpStatus: number | null = null;
-      const signal = AbortSignal.timeout(config().WEBHOOK_TIMEOUT_MS);
-      try {
-        const res = await fetchImpl(row.webhook_url, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'user-agent': 'logistics-service-webhook/1',
-            'x-event-id': `evt_${row.id}`,
-            'x-event-type': row.event_type,
-            'x-timestamp': timestamp,
-            'x-signature': signWebhook(row.webhook_secret, body),
-          },
-          body,
-          redirect: 'manual',
-          signal,
-        });
-        httpStatus = res.status;
-        if (res.status < 200 || res.status >= 300) {
-          error = `HTTP ${res.status}`;
-          errorCode = 'http_error';
-        }
-        await res.body?.cancel().catch(() => undefined);
-      } catch (err) {
-        const timedOut = signal.aborted || (err instanceof Error && err.name === 'TimeoutError');
-        errorCode = timedOut ? 'timeout' : 'network_error';
-        error = timedOut ? 'timeout' : err instanceof Error && err.message ? err.message : 'network error';
-      }
-
+      const { startedAt, durationMs, httpStatus, error, errorCode } = await deliverWebhook(
+        row.webhook_url, row.webhook_secret, webhookEnvelope(row), fetchImpl,
+      );
       const attempts = row.attempt_count + 1;
       const delay = nextRetryDelaySeconds(attempts);
       const outcome = errorCode === null ? 'sent' : delay === null ? 'dead' : 'failed';
       await c.query(
         `INSERT INTO webhook_deliveries (event_id, started_at, duration_ms, http_status, outcome, error_code)
          VALUES ($1, $2, $3, $4, $5, $6)`,
-        [row.id, startedAt, Math.round(performance.now() - started), httpStatus, outcome, errorCode],
+        [row.id, startedAt, durationMs, httpStatus, outcome, errorCode],
       );
       if (outcome === 'sent') {
         await c.query(

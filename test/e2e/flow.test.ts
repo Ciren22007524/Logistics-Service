@@ -712,6 +712,47 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     expect(await mod.repo.listTrackingEvents(id)).toHaveLength(1);
   });
 
+  it('reports shipping duration and incomplete milestones by Taipei creation date', async () => {
+    const completed = (await create('performance-done')).json().id;
+    const pending = (await create('performance-pending')).json().id;
+    const previousDay = (await create('performance-excluded')).json().id;
+    await mod.submit.submitShipment(completed);
+    await mod.db.db().query(
+      "UPDATE shipments SET created_at = '2025-12-01 16:00:00+00' WHERE id = ANY($1::uuid[])",
+      [[completed, pending]],
+    );
+    await mod.db.db().query("UPDATE shipments SET created_at = '2025-12-01 15:59:59+00' WHERE id = $1", [previousDay]);
+    await mod.db.db().query(
+      "UPDATE outbox_events SET created_at = '2025-12-01 17:00:00+00' WHERE payload->'data'->>'shipment_id' = $1",
+      [completed],
+    );
+    await mod.db.db().query(
+      "UPDATE shipments SET status = 'DELIVERED', delivered_at = '2025-12-02 00:00:00+00' WHERE id = $1",
+      [completed],
+    );
+    await mod.db.db().query(
+      `INSERT INTO tracking_events (shipment_id, status, raw_status, occurred_at, source, applied)
+       VALUES ($1, 'PICKED_UP', 'early', '2025-12-01 18:00:00+00', 'CALLBACK', false),
+              ($1, 'PICKED_UP', 'actual', '2025-12-01 20:00:00+00', 'CALLBACK', true)`,
+      [completed],
+    );
+
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const url = '/admin/api/reports/shipping-performance';
+    const query = `?from=2025-12-02&to=2025-12-02&tenant_id=${tenantId}&carrier_code=MOCK&submit_hours=1&delivery_hours=3`;
+    expect((await app.inject({ url: url + query })).statusCode).toBe(401);
+    const report = await app.inject({ url: url + query, headers: { cookie } });
+    expect(report.statusCode).toBe(200);
+    expect(report.json().data).toEqual([expect.objectContaining({
+      tenant_id: tenantId, carrier_code: 'MOCK', shipments: 2,
+      submit_avg_seconds: 3600, submit_complete: 1, submit_late: 0, submit_missing: 1, submit_open_late: 1,
+      delivery_avg_seconds: 14400, delivery_complete: 1, delivery_late: 1, delivery_missing: 1, delivery_open_late: 0,
+    })]);
+    const inverted = await app.inject({ url: url + query.replace('to=2025-12-02', 'to=2025-12-01'), headers: { cookie } });
+    expect(inverted.statusCode).toBe(400);
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

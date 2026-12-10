@@ -42,6 +42,7 @@ import { webhookEnvelope, type OutboxRow } from '../outbox/outbox.js';
 import { registerTrackingReconciliation } from './tracking-reconciliation.js';
 import { exceptionTarget, registerExceptionCases, validBigintId } from './exception-cases.js';
 import { registerShippingPerformance } from './shipping-performance.js';
+import { registerShipmentImport } from './shipment-import.js';
 
 const actorOf = (req: { admin?: { email: string | null; sub: string } }): Actor => ({
   id: `admin:${req.admin?.email ?? req.admin?.sub}`,
@@ -64,6 +65,7 @@ export async function adminRoutes(app: FastifyInstance) {
   registerTrackingReconciliation(app);
   registerShippingPerformance(app);
   registerExceptionCases(app);
+  registerShipmentImport(app, actorOf);
 
   app.get('/dashboard', async () => {
     const [byStatus, outbox, callbacks, recentFailed] = await Promise.all([

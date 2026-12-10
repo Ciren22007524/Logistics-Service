@@ -83,16 +83,8 @@ export interface CreateResult {
   replayed: boolean;
 }
 
-/**
- * 建立託運單（非同步送物流商）。
- * 冪等：(tenant_id, idempotency_key) 唯一鍵；同 key 併發只會有一筆，內容不同回 409。
- */
-export async function createShipment(
-  tenantId: string,
-  idempotencyKey: string,
-  body: unknown,
-  actor: Actor,
-): Promise<CreateResult> {
+/** 預覽與實際建單共用驗證。這一步只讀取資料，不建立託運單或排程。 */
+export async function prepareShipmentCreation(tenantId: string, idempotencyKey: string, body: unknown) {
   if (!idempotencyKey || idempotencyKey.length > 200) throw badRequest('缺少或過長的 Idempotency-Key header');
   const parsed = createShipmentSchema.safeParse(body);
   if (!parsed.success)
@@ -101,7 +93,7 @@ export async function createShipment(
 
   // 先查既有，避免重送時因帳號設定變更而報錯
   const existing = await findByIdempotencyKey(tenantId, idempotencyKey);
-  if (existing) return replay(existing, requestHash);
+  if (existing) return { kind: 'existing' as const, result: replay(existing, requestHash) };
 
   const { account, adapter } = await resolveAccount(tenantId, parsed.data);
   assertAccountAllowed(account);
@@ -114,6 +106,23 @@ export async function createShipment(
     );
   }
   if (Object.keys(errors).length) throw new HttpError(422, 'validation_failed', '資料未通過物流商規則', errors);
+
+  return { kind: 'ready' as const, account, normalized, requestHash };
+}
+
+/**
+ * 建立託運單（非同步送物流商）。
+ * 冪等：(tenant_id, idempotency_key) 唯一鍵；同 key 併發只會有一筆，內容不同回 409。
+ */
+export async function createShipment(
+  tenantId: string,
+  idempotencyKey: string,
+  body: unknown,
+  actor: Actor,
+): Promise<CreateResult> {
+  const prepared = await prepareShipmentCreation(tenantId, idempotencyKey, body);
+  if (prepared.kind === 'existing') return prepared.result;
+  const { account, normalized, requestHash } = prepared;
 
   const inserted = await tx(async (c) => {
     const r = await c.query<ShipmentRow>(

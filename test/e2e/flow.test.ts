@@ -890,6 +890,54 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     }
   });
 
+  it('previews home delivery CSV and imports only selected valid rows, once', async () => {
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const csv = '\uFEFF' + [
+      'external_ref,recipient_name,recipient_phone,recipient_address,weight_g,items_summary',
+      'CSV-READY,測試,0912345678,"台北市中正區測試路1號, 2樓",1200,"測試 ""品項"""',
+      'CSV-BAD,測試,abcdefgh,測試路,1200,物品',
+      'CSV-DUPLICATE,測試,0912345678,台北市中正區測試路1號,1200,物品',
+      'CSV-DUPLICATE,測試,0912345678,桃園市桃園區測試路2號,1200,物品',
+      'CSV-UNSELECTED,測試,0912345678,台北市中正區測試路1號,,物品',
+      'CSV-WEIGHT,測試,0912345678,台北市中正區測試路1號,2147483648,物品',
+    ].join('\r\n');
+    const url = '/admin/api/shipments/import';
+    const payload = { tenant_id: tenantId, carrier_account_id: mockAccountId, csv };
+    expect((await app.inject({ method: 'POST', url, headers: { cookie }, payload: { ...payload, mode: 'preview' } })).statusCode).toBe(403);
+
+    const send = (extra: object) => app.inject({ method: 'POST', url, headers, payload: { ...payload, ...extra } });
+    const preview = await send({ mode: 'preview' });
+    expect(preview.statusCode).toBe(200);
+    expect(preview.json().data).toEqual([
+      expect.objectContaining({ row: 1, result: 'ready' }),
+      expect.objectContaining({ row: 2, result: 'invalid', errors: expect.objectContaining({ 'recipient.phone': expect.any(String) }) }),
+      expect.objectContaining({ row: 3, result: 'invalid', errors: expect.objectContaining({ external_ref: expect.any(String) }) }),
+      expect.objectContaining({ row: 4, result: 'invalid' }),
+      expect.objectContaining({ row: 5, result: 'ready' }),
+      expect.objectContaining({ row: 6, result: 'invalid', errors: expect.objectContaining({ weight_g: expect.any(String) }) }),
+    ]);
+    const imported = () => mod.db.db().query("SELECT id, external_ref FROM shipments WHERE external_ref LIKE 'CSV-%'");
+    expect((await imported()).rowCount).toBe(0);
+    const results = await Promise.all([send({ mode: 'import', rows: [1, 2] }), send({ mode: 'import', rows: [1, 2] })]);
+    expect(results.map((response) => response.statusCode)).toEqual([200, 200]);
+    expect(results.map((response) => response.json().data[0].result).sort()).toEqual(['created', 'existing']);
+    expect(results[0]!.json().data[1].result).toBe('invalid');
+    expect(results[0]!.json().data[4].result).toBe('not_selected');
+    const { rows: [row], rowCount } = await imported();
+    expect(rowCount).toBe(1);
+    expect(row).toMatchObject({ external_ref: 'CSV-READY' });
+    const job = await mod.queues.queue(mod.queues.QUEUE.submitShipment).getJob(`submit-${row!.id}-0`);
+    expect(job?.data).toEqual({ shipmentId: row!.id });
+    expect((await mod.repo.getPackage(row!.id))?.weight_g).toBe(1200);
+    expect((await shipmentRow(row!.id)).recipient.address).toBe('台北市中正區測試路1號, 2樓');
+    expect((await send({ mode: 'preview' })).json().data[0]).toMatchObject({ result: 'existing', shipment_id: row!.id });
+    expect((await send({ mode: 'preview', csv: csv.replace('1200,"測試', '1400,"測試') })).json().data[0].result).toBe('conflict');
+    expect((await send({ mode: 'preview', csv: 'external_ref,recipient_name\nCSV-1,測試' })).statusCode).toBe(400);
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

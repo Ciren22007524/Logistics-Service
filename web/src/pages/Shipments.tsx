@@ -114,6 +114,7 @@ export function ShipmentsPage() {
           <button disabled={selected.size === 0 || selected.size > 500 || exporting} onClick={() => void exportForPlanning()}>
             {exporting ? '匯出中…' : `匯出配送資料（${selected.size}）`}
           </button>
+          <Link className="btn" to="/shipments/import">批次匯入</Link>
           <Link className="btn primary" to="/shipments/new">
             建立測試單
           </Link>

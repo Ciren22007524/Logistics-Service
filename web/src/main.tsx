@@ -10,6 +10,7 @@ import { LoginPage } from './pages/Login';
 import { NewShipmentPage, StoreSelectedPage } from './pages/NewShipment';
 import { OutboxPage } from './pages/Outbox';
 import { ShipmentDetailPage } from './pages/ShipmentDetail';
+import { ShipmentImportPage } from './pages/ShipmentImport';
 import { ShipmentsPage } from './pages/Shipments';
 import { ShippingPerformancePage } from './pages/ShippingPerformance';
 import { TenantsPage } from './pages/Tenants';
@@ -95,6 +96,7 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/tracking-reconciliation" element={<TrackingReconciliationPage />} />
           <Route path="/reports/shipping-performance" element={<ShippingPerformancePage />} />
           <Route path="/shipments/new" element={<NewShipmentPage />} />
+          <Route path="/shipments/import" element={<ShipmentImportPage />} />
           <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
           <Route path="/store-selected" element={<StoreSelectedPage />} />
           <Route path="/outbox" element={<OutboxPage />} />

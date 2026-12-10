@@ -216,6 +216,7 @@ export async function transition(
   const r = await c.query<ShipmentRow>(
     `UPDATE shipments SET
        status = $2,
+       stale_alerted_at = CASE WHEN status <> $2 THEN NULL ELSE stale_alerted_at END,
        tracking_number = COALESCE($3, tracking_number),
        carrier_shipment_id = COALESCE($4, carrier_shipment_id),
        carrier_payload = COALESCE($5, carrier_payload),
@@ -393,7 +394,7 @@ export async function retryShipment(shipmentId: string, actor: Actor): Promise<S
     if (s.status === 'CREATED') return s;
     if (!RETRYABLE.includes(s.status)) throw new HttpError(409, 'not_retryable', `狀態 ${s.status} 不能重新送出`);
     const r = await c.query<ShipmentRow>(
-      `UPDATE shipments SET status = 'CREATED', last_error = NULL, attempt_count = 0, updated_at = now()
+      `UPDATE shipments SET status = 'CREATED', last_error = NULL, attempt_count = 0, stale_alerted_at = NULL, updated_at = now()
        WHERE id = $1 RETURNING *`,
       [s.id],
     );

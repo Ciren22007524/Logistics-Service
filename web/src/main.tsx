@@ -5,6 +5,7 @@ import { api, setCsrf, type Me } from './api';
 import { CallbacksPage } from './pages/Callbacks';
 import { CarrierAccountsPage } from './pages/CarrierAccounts';
 import { DashboardPage } from './pages/Dashboard';
+import { ExceptionsPage } from './pages/Exceptions';
 import { LoginPage } from './pages/Login';
 import { NewShipmentPage, StoreSelectedPage } from './pages/NewShipment';
 import { OutboxPage } from './pages/Outbox';
@@ -50,6 +51,7 @@ function Layout({ me }: { me: Me }) {
         <nav className="nav">
           <NavLink to="/" end>總覽</NavLink>
           <NavLink to="/shipments">託運單</NavLink>
+          <NavLink to="/exceptions">物流異常</NavLink>
           <NavLink to="/shipments/new">建立測試單</NavLink>
           <NavLink to="/outbox">Webhook 事件</NavLink>
           <NavLink to="/carrier-callbacks">物流商回調</NavLink>
@@ -85,6 +87,7 @@ createRoot(document.getElementById('root')!).render(
         <Route element={<RequireLogin />}>
           <Route path="/" element={<DashboardPage />} />
           <Route path="/shipments" element={<ShipmentsPage />} />
+          <Route path="/exceptions" element={<ExceptionsPage />} />
           <Route path="/shipments/new" element={<NewShipmentPage />} />
           <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
           <Route path="/store-selected" element={<StoreSelectedPage />} />

@@ -6,13 +6,18 @@
  */
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
+import { Worker } from 'bullmq';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+let failLabelUpload = false;
 const objects = new Map<string, { body: Uint8Array; type: string }>();
 vi.mock('../../src/infra/storage/s3.js', () => ({
   ensureBucket: async () => undefined,
-  putObject: async (key: string, body: Uint8Array, type: string) => void objects.set(key, { body, type }),
+  putObject: async (key: string, body: Uint8Array, type: string) => {
+    if (failLabelUpload) throw new Error('label storage unavailable');
+    objects.set(key, { body, type });
+  },
   getObject: async (key: string) => {
     const o = objects.get(key);
     if (!o) throw new Error('NoSuchKey');
@@ -414,8 +419,49 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
       throw new Error('ECONNREFUSED');
     }) as unknown as typeof fetch);
     expect(stats.dead).toBe(1);
-    const r = await mod.db.db().query('SELECT status, last_error FROM outbox_events WHERE id = $1', [rows[0]!.id]);
-    expect(r.rows[0]).toMatchObject({ status: 'DEAD', last_error: 'ECONNREFUSED' });
+    const r = await mod.db.db().query('SELECT status, last_error, last_attempt_at FROM outbox_events WHERE id = $1', [rows[0]!.id]);
+    expect(r.rows[0]).toMatchObject({ status: 'DEAD', last_error: 'ECONNREFUSED', last_attempt_at: expect.any(Date) });
+  });
+
+  it('lists actionable exceptions and removes them after an admin queues a retry', async () => {
+    const url = '/admin/api/exceptions';
+    expect((await app.inject({ url })).statusCode).toBe(401);
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const admin = { cookie, 'x-csrf-token': me.json().csrf_token };
+
+    const id = (await create('exception-failed', body({
+      external_ref: 'EXCEPTION-ORDER',
+      recipient: { name: '驗證失敗', phone: '0912345678', address: '台北市中正區1號' },
+    }))).json().id;
+    expect(await mod.submit.submitShipment(id)).toBe('failed');
+    const { rows: [event] } = await mod.db.db().query<{ id: string }>(
+      `INSERT INTO outbox_events (tenant_id, event_type, payload, status, attempt_count, last_error)
+       VALUES ($1, 'shipment.failed', $2, 'DEAD', 7, 'HTTP 503') RETURNING id`,
+      [tenantId, JSON.stringify({ data: { shipment_id: id, external_ref: 'EXCEPTION-ORDER' } })],
+    );
+
+    const list = await app.inject({ url, headers: admin });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().data).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'shipment', id, tenant_name: 'T1', attempt_count: 1, last_attempt_at: expect.any(String) }),
+      expect.objectContaining({ kind: 'webhook', id: event!.id, shipment_id: id, last_error: 'HTTP 503', last_attempt_at: null }),
+    ]));
+    const filtered = await app.inject({ url: url + '?kind=webhook&limit=1', headers: admin });
+    expect(filtered.json()).toMatchObject({ data: [{ kind: 'webhook', id: event!.id }], has_more: true });
+
+    const redeliver = `/admin/api/outbox/${event!.id}/redeliver?only_dead=true`;
+    expect((await app.inject({ method: 'POST', url: redeliver, headers: { cookie } })).statusCode).toBe(403);
+    const redeliveries = await Promise.all([
+      app.inject({ method: 'POST', url: redeliver, headers: admin }),
+      app.inject({ method: 'POST', url: redeliver, headers: admin }),
+    ]);
+    expect(redeliveries.map((response) => response.statusCode).sort()).toEqual([200, 409]);
+    expect((await app.inject({ method: 'POST', url: `/admin/api/shipments/${id}/retry`, headers: admin })).statusCode).toBe(200);
+
+    const refreshed = await app.inject({ url, headers: admin });
+    expect(refreshed.json().data.find((item: { shipment_id: string }) => item.shipment_id === id)).toBeUndefined();
   });
 
   it('admin API requires session and CSRF; dev bypass login works', async () => {
@@ -490,6 +536,117 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     const r = await create('prod-1', body({ carrier_account_id: prodId }));
     expect(r.statusCode).toBe(422);
     expect(r.json().error.code).toBe('production_account_forbidden');
+  });
+
+  it('shows a label failure after the final attempt and clears it when the label becomes downloadable', async () => {
+    const id = (await create('label-exception')).json().id;
+    expect(await mod.submit.submitShipment(id)).toBe('submitted');
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const admin = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const list = async () => (await app.inject({ url: '/admin/api/exceptions?kind=label', headers: admin })).json().data;
+    failLabelUpload = true;
+    try {
+      await expect(mod.label.runFetchLabel(id, false, 1, 5)).rejects.toThrow('label storage unavailable');
+      expect(await list()).toEqual([]);
+      await expect(mod.label.runFetchLabel(id, false, 5, 5)).rejects.toThrow('label storage unavailable');
+      expect(await list()).toEqual([expect.objectContaining({ id, attempt_count: 5, last_error: 'label storage unavailable' })]);
+    } finally {
+      failLabelUpload = false;
+    }
+    const retry = await app.inject({ method: 'POST', url: `/admin/api/shipments/${id}/refetch-label`, headers: admin });
+    expect(retry.statusCode).toBe(200);
+    const queue = mod.queues.queue<{ shipmentId: string }>(mod.queues.QUEUE.fetchLabel);
+    const job = (await queue.getWaiting()).find((candidate) => candidate.name === 'label-force' && candidate.data.shipmentId === id);
+    expect(job).toBeDefined();
+    expect(await mod.label.runFetchLabel(job!.data.shipmentId, true, 1, job!.opts.attempts!)).toBe('stored');
+    expect(await list()).toEqual([]);
+    expect((await app.inject({ url: `/admin/api/shipments/${id}/label`, headers: admin })).statusCode).toBe(302);
+  });
+
+  it('requeues a failed verified callback and applies the tracking event once', async () => {
+    const queue = mod.queues.queue<{ callbackId: string }>(mod.queues.QUEUE.processCallback);
+    await queue.drain(true);
+    const tracking = 'MOCK-LATE-REFERENCE';
+    const occurredAt = new Date().toISOString();
+    expect((await sendMockCallback(tracking, 'M10', occurredAt)).statusCode).toBe(200);
+    expect((await sendMockCallback(tracking, 'M10', occurredAt, 'bad-signature')).statusCode).not.toBe(200);
+    const worker = new Worker<{ callbackId: string }>(queue.name, null, {
+      connection: mod.redis.newRedisConnection(), autorun: false,
+    });
+    try {
+      const job = (await worker.getNextJob('callback-test', { block: false }))!;
+      const id = job.data.callbackId;
+      const login = await app.inject({ url: '/auth/login' });
+      const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+      const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+      const admin = { cookie, 'x-csrf-token': me.json().csrf_token };
+      const list = async () => (await app.inject({ url: '/admin/api/exceptions?kind=callback', headers: admin })).json().data;
+      await expect(mod.callbacks.runCallback(id, 1, 8)).rejects.toThrow('shipment not found');
+      expect(await list()).not.toEqual(expect.arrayContaining([expect.objectContaining({ id })]));
+      const failure = await mod.callbacks.runCallback(id, 8, 8).catch((error: Error) => error);
+      job.discard();
+      await job.moveToFailed(failure as Error, 'callback-test', false);
+      const exceptions = await list();
+      expect(exceptions).toEqual(expect.arrayContaining([expect.objectContaining({ id, attempt_count: 8, can_retry: true })]));
+      const invalid = exceptions.find((item: { last_error: string }) => item.last_error === 'signature verification failed');
+      expect(invalid.can_retry).toBe(false);
+      expect((await app.inject({ method: 'POST', url: `/admin/api/callbacks/${invalid.id}/retry`, headers: admin })).statusCode).toBe(409);
+
+      const shipmentId = (await create('late-callback')).json().id;
+      await mod.submit.submitShipment(shipmentId);
+      await mod.db.db().query('UPDATE shipments SET tracking_number = $2 WHERE id = $1', [shipmentId, tracking]);
+      const retry = await app.inject({ method: 'POST', url: `/admin/api/callbacks/${id}/retry`, headers: admin });
+      expect(retry.statusCode).toBe(200);
+      const replay = (await worker.getNextJob('callback-replay', { block: false }))!;
+      expect(replay.data.callbackId).toBe(id);
+      expect(replay.attemptsMade).toBe(0);
+      expect(await mod.callbacks.runCallback(id, 1, 8)).toBe('processed');
+      await replay.moveToCompleted('processed', 'callback-replay', false);
+      expect(await mod.callbacks.processCallback(id)).toBe('skipped');
+      expect(await mod.repo.listTrackingEvents(shipmentId)).toHaveLength(1);
+      expect(await list()).not.toEqual(expect.arrayContaining([expect.objectContaining({ id })]));
+    } finally {
+      await worker.close();
+    }
+  });
+
+  it('claims a stale shipment once across concurrent scans', async () => {
+    const id = (await create('stale-exception')).json().id;
+    await mod.db.db().query("UPDATE shipments SET updated_at = now() - interval '2 hours' WHERE id = $1", [id]);
+    const results = await Promise.all([mod.daily.staleAlert(), mod.daily.staleAlert()]);
+    expect(results.map((result) => result.CREATED).sort()).toEqual([0, 1]);
+    expect((await mod.daily.staleAlert()).CREATED).toBe(0);
+    await mod.submit.submitShipment(id);
+    const { rows } = await mod.db.db().query('SELECT stale_alerted_at FROM shipments WHERE id = $1', [id]);
+    expect(rows[0].stale_alerted_at).toBeNull();
+  });
+
+  it('exports selected shipment inputs in order and reports missing values without recipient data', async () => {
+    const ready = (await create('export-ready')).json().id;
+    const incomplete = (await create('export-incomplete', body({ package: null, preferred_time_slot: null }))).json().id;
+    const missing = '00000000-0000-4000-8000-000000000001';
+    const url = '/admin/api/shipments/route-planning/export';
+    const payload = { shipment_ids: [incomplete, missing, ready, ready.toUpperCase()] };
+    expect((await app.inject({ method: 'POST', url, payload })).statusCode).toBe(401);
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const admin = { cookie, 'x-csrf-token': me.json().csrf_token };
+    expect((await app.inject({ method: 'POST', url, headers: { cookie }, payload })).statusCode).toBe(403);
+    const result = await app.inject({ method: 'POST', url, headers: admin, payload });
+    expect(result.statusCode).toBe(200);
+    expect(result.json()).toEqual({
+      version: 1,
+      shipments: [
+        { shipment_id: incomplete, service_type: 'HOME_DELIVERY', status: 'CREATED',
+          weight_g: null, preferred_time_slot: null, missing_fields: ['weight_g', 'preferred_time_slot'] },
+        { shipment_id: ready, service_type: 'HOME_DELIVERY', status: 'CREATED',
+          weight_g: 1200, preferred_time_slot: 'AFTERNOON', missing_fields: [] },
+      ],
+      missing_shipment_ids: [missing],
+    });
   });
 
   it('healthz', async () => {

@@ -15,6 +15,7 @@ export function ShipmentsPage() {
   const [rows, setRows] = useState<Shipment[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [tenants, setTenants] = useState<Tenant[]>([]);
@@ -80,6 +81,28 @@ export function ShipmentsPage() {
     }
   };
 
+  const exportForPlanning = async () => {
+    setExporting(true);
+    try {
+      const result = await api('/admin/api/shipments/route-planning/export', {
+        method: 'POST',
+        json: { shipment_ids: [...selected] },
+      });
+      const file = new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(file);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'route-planning-shipments.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setError(null);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <div className="stack">
       <div className="page-head">
@@ -87,6 +110,9 @@ export function ShipmentsPage() {
         <div className="row">
           <button disabled={selected.size === 0} onClick={printSelected}>
             合併列印標籤（{selected.size}）
+          </button>
+          <button disabled={selected.size === 0 || selected.size > 500 || exporting} onClick={() => void exportForPlanning()}>
+            {exporting ? '匯出中…' : `匯出配送資料（${selected.size}）`}
           </button>
           <Link className="btn primary" to="/shipments/new">
             建立測試單

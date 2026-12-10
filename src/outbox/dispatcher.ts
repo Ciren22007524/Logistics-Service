@@ -76,7 +76,7 @@ export async function dispatchBatch(limit = 20, fetchImpl: typeof fetch = fetch)
       const attempts = row.attempt_count + 1;
       if (!error) {
         await c.query(
-          `UPDATE outbox_events SET status = 'SENT', sent_at = now(), attempt_count = $2, last_error = NULL WHERE id = $1`,
+          `UPDATE outbox_events SET status = 'SENT', sent_at = now(), attempt_count = $2, last_error = NULL, last_attempt_at = clock_timestamp() WHERE id = $1`,
           [row.id, attempts],
         );
         stats.sent++;
@@ -85,7 +85,7 @@ export async function dispatchBatch(limit = 20, fetchImpl: typeof fetch = fetch)
       }
       const delay = nextRetryDelaySeconds(attempts);
       if (delay === null) {
-        await c.query(`UPDATE outbox_events SET status = 'DEAD', attempt_count = $2, last_error = $3 WHERE id = $1`, [
+        await c.query(`UPDATE outbox_events SET status = 'DEAD', attempt_count = $2, last_error = $3, last_attempt_at = clock_timestamp() WHERE id = $1`, [
           row.id,
           attempts,
           error,
@@ -99,7 +99,7 @@ export async function dispatchBatch(limit = 20, fetchImpl: typeof fetch = fetch)
         });
       } else {
         await c.query(
-          `UPDATE outbox_events SET attempt_count = $2, last_error = $3,
+          `UPDATE outbox_events SET attempt_count = $2, last_error = $3, last_attempt_at = clock_timestamp(),
              next_retry_at = now() + make_interval(secs => $4) WHERE id = $1`,
           [row.id, attempts, error, delay],
         );

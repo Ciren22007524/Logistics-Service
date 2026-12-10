@@ -30,7 +30,7 @@ import {
   revokeApiKey,
   updateTenant,
 } from '../infra/db/repositories.js';
-import { enqueueFetchLabelForce } from '../infra/queue/queues.js';
+import { enqueueFetchLabelForce, requeueCallback } from '../infra/queue/queues.js';
 import { HttpError, badRequest, notFound } from '../lib/errors.js';
 import { toTaipeiIso } from '../lib/time.js';
 import { webhookEnvelope, type OutboxRow } from '../outbox/outbox.js';
@@ -44,6 +44,8 @@ const iso = <T extends object>(row: T, keys: (keyof T)[]) => {
   for (const k of keys) out[k as string] = toTaipeiIso(row[k] as unknown as Date | null);
   return out;
 };
+
+const validCallbackId = (id: string) => /^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n;
 
 const tenantOut = (t: Awaited<ReturnType<typeof listTenants>>[number]) => ({
   ...iso(t, ['created_at']),
@@ -75,6 +77,57 @@ export async function adminRoutes(app: FastifyInstance) {
     };
   });
 
+  app.get('/exceptions', async (req) => {
+    const { kind, offset, limit } = parseOrThrow(
+      z.object({
+        kind: z.enum(['shipment', 'webhook', 'label', 'callback']).optional(),
+        offset: z.coerce.number().int().min(0).max(2147483647).default(0),
+        limit: z.coerce.number().int().min(1).max(100).default(30),
+      }),
+      req.query,
+    );
+    const r = await db().query(
+      `SELECT kind, id, tenant_name, shipment_id, external_ref, description, attempt_count, last_error, last_attempt_at, created_at, can_retry
+       FROM (
+         SELECT 'shipment' AS kind, s.id::text AS id, t.name AS tenant_name, s.id::text AS shipment_id,
+           s.external_ref, s.carrier_code AS description, s.attempt_count, s.last_error,
+           s.updated_at AS last_attempt_at, s.created_at, TRUE AS can_retry
+         FROM shipments s JOIN tenants t ON t.id = s.tenant_id
+         WHERE s.status = 'FAILED' AND ($1::text IS NULL OR $1 = 'shipment')
+         UNION ALL
+         SELECT 'webhook', o.id::text, t.name, o.payload->'data'->>'shipment_id',
+           o.payload->'data'->>'external_ref', o.event_type, o.attempt_count, o.last_error,
+           o.last_attempt_at, o.created_at, TRUE
+         FROM outbox_events o JOIN tenants t ON t.id = o.tenant_id
+         WHERE o.status = 'DEAD' AND ($1::text IS NULL OR $1 = 'webhook')
+         UNION ALL
+         SELECT 'label', s.id::text, t.name, s.id::text, s.external_ref, s.carrier_code,
+           s.label_attempt_count, s.label_error, s.label_failed_at, s.created_at, TRUE
+         FROM shipments s JOIN tenants t ON t.id = s.tenant_id
+         WHERE s.label_failed_at IS NOT NULL AND s.label_url IS NULL AND s.status NOT IN ('CANCELLED', 'FAILED')
+           AND ($1::text IS NULL OR $1 = 'label')
+         UNION ALL
+         SELECT 'callback', c.id::text, t.name, c.shipment_id::text, s.external_ref, c.carrier_code,
+           c.attempt_count, c.error, c.last_attempt_at, c.received_at,
+           (c.kind = 'TRACKING' AND c.verified IS TRUE AND c.processed_at IS NULL AND c.last_attempt_at IS NOT NULL)
+         FROM carrier_callbacks c
+         LEFT JOIN shipments s ON s.id = c.shipment_id
+         LEFT JOIN carrier_accounts a ON a.id = c.carrier_account_id
+         LEFT JOIN tenants t ON t.id = COALESCE(s.tenant_id, a.tenant_id)
+         WHERE c.error IS NOT NULL
+           AND (c.verified IS FALSE OR c.processed_at IS NOT NULL OR c.last_attempt_at IS NOT NULL)
+           AND ($1::text IS NULL OR $1 = 'callback')
+       ) exceptions
+       ORDER BY COALESCE(last_attempt_at, created_at) DESC, kind, id
+       LIMIT $2 OFFSET $3`,
+      [kind ?? null, limit + 1, offset],
+    );
+    return {
+      data: r.rows.slice(0, limit).map((row) => iso(row, ['last_attempt_at', 'created_at'])),
+      has_more: r.rows.length > limit,
+    };
+  });
+
   // ---------------- shipments ----------------
 
   app.get('/shipments', async (req) => {
@@ -99,6 +152,43 @@ export async function adminRoutes(app: FastifyInstance) {
       limit: q.limit,
     });
     return { data: rows.map(serializeShipment), next_cursor: nextCursor };
+  });
+
+  app.post('/shipments/route-planning/export', async (req, reply) => {
+    const { shipment_ids } = parseOrThrow(
+      z.object({ shipment_ids: z.array(z.string().uuid().transform((id) => id.toLowerCase())).min(1).max(500) }),
+      req.body,
+    );
+    const ids = [...new Set(shipment_ids)];
+    const { rows } = await db().query<{
+      shipment_id: string;
+      service_type: string;
+      status: string;
+      weight_g: number | null;
+      preferred_time_slot: string | null;
+    }>(
+      `SELECT s.id AS shipment_id, s.service_type, s.status, p.weight_g, s.preferred_time_slot
+       FROM unnest($1::uuid[]) WITH ORDINALITY AS selection(id, position)
+       JOIN shipments s ON s.id = selection.id
+       LEFT JOIN LATERAL (
+         SELECT CASE WHEN count(*) = count(weight_g) THEN sum(weight_g)::float8 END AS weight_g
+         FROM packages WHERE shipment_id = s.id
+       ) p ON true
+       ORDER BY selection.position`,
+      [ids],
+    );
+    const found = new Set(rows.map((row) => row.shipment_id));
+    return reply.header('cache-control', 'no-store').send({
+      version: 1,
+      shipments: rows.map((row) => ({
+        ...row,
+        missing_fields: [
+          ...(row.weight_g === null ? ['weight_g'] : []),
+          ...(!row.preferred_time_slot?.trim() ? ['preferred_time_slot'] : []),
+        ],
+      })),
+      missing_shipment_ids: ids.filter((id) => !found.has(id)),
+    });
   });
 
   app.get<{ Params: { id: string } }>('/shipments/:id', async (req) => {
@@ -231,21 +321,57 @@ export async function adminRoutes(app: FastifyInstance) {
   /** 手動重送 webhook（DEAD 或 SENT 都可） */
   app.post<{ Params: { id: string } }>('/outbox/:id/redeliver', async (req) => {
     if (!/^\d+$/.test(req.params.id)) throw notFound('event');
-    const r = await db().query(
-      `UPDATE outbox_events SET status = 'PENDING', attempt_count = 0, next_retry_at = now(), last_error = NULL
-       WHERE id = $1 RETURNING tenant_id`,
-      [req.params.id],
-    );
-    if (!r.rows[0]) throw notFound('event');
-    await audit(db(), { tenant_id: r.rows[0].tenant_id, actor: actorOf(req).id, action: 'outbox.redeliver', detail: { event_id: req.params.id } });
+    const { only_dead } = parseOrThrow(z.object({ only_dead: z.literal('true').optional() }), req.query);
+    await tx(async (c) => {
+      const r = await c.query<{ tenant_id: string }>(
+        `UPDATE outbox_events SET status = 'PENDING', attempt_count = 0, next_retry_at = now(),
+           last_error = NULL, last_attempt_at = NULL
+         WHERE id = $1 AND (NOT $2::boolean OR status = 'DEAD') RETURNING tenant_id`,
+        [req.params.id, only_dead === 'true'],
+      );
+      const event = r.rows[0];
+      if (!event) {
+        if (only_dead && (await c.query('SELECT 1 FROM outbox_events WHERE id = $1', [req.params.id])).rowCount) {
+          throw new HttpError(409, 'event_not_dead', '此事件已離開重試用盡狀態，請重新整理');
+        }
+        throw notFound('event');
+      }
+      await audit(c, { tenant_id: event.tenant_id, actor: actorOf(req).id, action: 'outbox.redeliver', detail: { event_id: req.params.id } });
+    });
     return { ok: true };
   });
 
-  app.get<{ Querystring: { errors?: string } }>('/callbacks', async (req) => {
+  app.post<{ Params: { id: string } }>('/callbacks/:id/retry', async (req) => {
+    const { id } = req.params;
+    if (!validCallbackId(id)) throw notFound('callback');
+    const r = await db().query<{ tenant_id: string | null; can_retry: boolean }>(
+      `SELECT a.tenant_id,
+         (c.kind = 'TRACKING' AND c.verified IS TRUE AND c.processed_at IS NULL
+           AND c.error IS NOT NULL AND c.last_attempt_at IS NOT NULL) AS can_retry
+       FROM carrier_callbacks c LEFT JOIN carrier_accounts a ON a.id = c.carrier_account_id
+       WHERE c.id = $1`,
+      [id],
+    );
+    const callback = r.rows[0];
+    if (!callback) throw notFound('callback');
+    if (!callback.can_retry) throw new HttpError(409, 'callback_not_retryable', '此回調無法重新處理');
+    if (!(await requeueCallback(id))) {
+      throw new HttpError(409, 'callback_already_queued', '此回調已排程或處理完畢');
+    }
+    await audit(db(), {
+      tenant_id: callback.tenant_id, actor: actorOf(req).id, action: 'callback.retry', detail: { callback_id: id },
+    });
+    return { ok: true };
+  });
+
+  app.get<{ Querystring: { errors?: string; id?: string } }>('/callbacks', async (req) => {
+    const { errors, id } = req.query;
+    if (id !== undefined && !validCallbackId(id)) throw notFound('callback');
     const r = await db().query(
       `SELECT id, carrier_code, kind, carrier_account_id, shipment_id, verified, processed_at, error, received_at, body
-       FROM carrier_callbacks WHERE ($1::boolean IS FALSE OR error IS NOT NULL) ORDER BY id DESC LIMIT 100`,
-      [req.query.errors === 'true'],
+       FROM carrier_callbacks WHERE ($1::boolean IS FALSE OR error IS NOT NULL) AND ($2::bigint IS NULL OR id = $2)
+       ORDER BY id DESC LIMIT 100`,
+      [errors === 'true', id ?? null],
     );
     return { data: r.rows.map((c) => iso(c, ['received_at', 'processed_at'])) };
   });

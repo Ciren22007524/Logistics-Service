@@ -1,6 +1,6 @@
 import { Worker, type Job } from 'bullmq';
 import { config } from '../config.js';
-import { processCallback } from '../domain/tracking/callbacks.js';
+import { runCallback } from '../domain/tracking/callbacks.js';
 import { QUEUE, queue } from '../infra/queue/queues.js';
 import { newRedisConnection } from '../infra/redis.js';
 import { ensureBucket } from '../infra/storage/s3.js';
@@ -8,7 +8,7 @@ import { alert } from '../lib/alert.js';
 import { logger } from '../lib/logger.js';
 import { startDispatcher } from '../outbox/dispatcher.js';
 import { cvsExpiryCheck, staleAlert } from './daily-checks.js';
-import { fetchLabel } from './fetch-label.js';
+import { runFetchLabel } from './fetch-label.js';
 import { runHealthCheck } from './health-check.js';
 import { pollShipment, scanForPolling } from './poll-tracking.js';
 import { submitShipment } from './submit-shipment.js';
@@ -34,8 +34,8 @@ export async function startWorkers(): Promise<{ stop: () => Promise<void> }> {
   };
 
   add<{ shipmentId: string }>(QUEUE.submitShipment, (j) => submitShipment(j.data.shipmentId));
-  add<{ shipmentId: string }>(QUEUE.fetchLabel, (j) => fetchLabel(j.data.shipmentId, j.name === 'label-force'));
-  add<{ callbackId: string }>(QUEUE.processCallback, (j) => processCallback(j.data.callbackId), 10);
+  add<{ shipmentId: string }>(QUEUE.fetchLabel, (j) => runFetchLabel(j.data.shipmentId, j.name === 'label-force', j.attemptsMade + 1, j.opts.attempts ?? 1));
+  add<{ callbackId: string }>(QUEUE.processCallback, (j) => runCallback(j.data.callbackId, j.attemptsMade + 1, j.opts.attempts ?? 1), 10);
   add<{ shipmentId: string }>(QUEUE.pollTracking, (j) => pollShipment(j.data.shipmentId), 3);
   add(
     QUEUE.scheduled,

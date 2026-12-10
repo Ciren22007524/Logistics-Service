@@ -1,7 +1,7 @@
 import { carriers } from '../carriers/carrier.registry.js';
 import { toCarrierError } from '../carriers/errors.js';
 import { transition } from '../domain/shipment/shipment.service.js';
-import { tx } from '../infra/db/pool.js';
+import { db, tx } from '../infra/db/pool.js';
 import { getCarrierAccount, getShipment, lockShipment } from '../infra/db/repositories.js';
 import { putObject } from '../infra/storage/s3.js';
 import { logger } from '../lib/logger.js';
@@ -35,11 +35,12 @@ export async function fetchLabel(shipmentId: string, force = false): Promise<'st
   const key = labelKey(s, file.extension);
   await putObject(key, file.content, file.contentType);
 
-  await tx(async (c) => {
+  const stored = await tx(async (c) => {
     const locked = await lockShipment(c, s.id);
-    if (!locked) return;
+    if (!locked || ['CANCELLED', 'FAILED'].includes(locked.status) || (locked.label_url && !force)) return false;
     const r = await c.query(
-      'UPDATE shipments SET label_url = $2, label_content_type = $3, updated_at = now() WHERE id = $1 RETURNING *',
+      `UPDATE shipments SET label_url = $2, label_content_type = $3, updated_at = now(),
+         label_error = NULL, label_failed_at = NULL, label_attempt_count = NULL WHERE id = $1 RETURNING *`,
       [s.id, key, file.contentType],
     );
     let updated = r.rows[0];
@@ -53,7 +54,25 @@ export async function fetchLabel(shipmentId: string, force = false): Promise<'st
         'shipment.label_ready',
         shipmentEventData(updated, { label_content_type: file.contentType }),
       );
+    return true;
   });
+  if (!stored) return 'skipped';
   logger.info({ shipment_id: s.id, content_type: file.contentType }, 'label stored');
   return 'stored';
+}
+
+/** BullMQ 呼叫入口：只有最後一次失敗會進入待處理清單。 */
+export async function runFetchLabel(shipmentId: string, force: boolean, attempt: number, attempts: number) {
+  try {
+    return await fetchLabel(shipmentId, force);
+  } catch (error) {
+    if (attempt >= attempts) {
+      await db().query(
+        `UPDATE shipments SET label_error = $2, label_failed_at = clock_timestamp(), label_attempt_count = $3
+         WHERE id = $1 AND label_url IS NULL AND status NOT IN ('CANCELLED', 'FAILED')`,
+        [shipmentId, error instanceof Error ? error.message : String(error), attempt],
+      );
+    }
+    throw error;
+  }
 }

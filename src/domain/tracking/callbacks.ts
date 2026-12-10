@@ -91,6 +91,7 @@ export async function receiveCallback(
     await enqueueCallback(callbackId);
   } catch (err) {
     // 佇列掛掉時：原文已存，回錯誤讓物流商重送
+    await recordCallbackFailure(callbackId, '無法將回調加入處理佇列', 0);
     logger.error({ err, callback_id: callbackId }, 'enqueue callback failed');
     return adapter.callbackAck('ERROR');
   }
@@ -100,16 +101,15 @@ export async function receiveCallback(
 
 async function markCallback(
   id: string,
-  m: { error?: string | null; verified?: boolean; processed?: boolean; shipmentId?: string },
+  m: { error?: string | null; verified?: boolean; processed?: boolean },
 ) {
   await db().query(
     `UPDATE carrier_callbacks SET
        error = COALESCE($2, error),
        verified = COALESCE($3, verified),
-       processed_at = CASE WHEN $4::boolean THEN now() ELSE processed_at END,
-       shipment_id = COALESCE($5, shipment_id)
+       processed_at = CASE WHEN $4::boolean THEN now() ELSE processed_at END
      WHERE id = $1`,
-    [id, m.error ?? null, m.verified ?? null, Boolean(m.processed), m.shipmentId ?? null],
+    [id, m.error ?? null, m.verified ?? null, Boolean(m.processed)],
   );
 }
 
@@ -150,10 +150,32 @@ export async function processCallback(callbackId: string): Promise<'processed' |
     return 'skipped';
   }
   const result = await ingestTrackingEvents(shipment.id, parsed.events, 'CALLBACK');
-  await markCallback(callbackId, { processed: true, error: null, shipmentId: shipment.id });
-  await db().query('UPDATE carrier_callbacks SET error = NULL WHERE id = $1', [callbackId]);
+  await db().query(
+    `UPDATE carrier_callbacks SET processed_at = now(), shipment_id = $2, error = NULL
+     WHERE id = $1 AND processed_at IS NULL`,
+    [callbackId, shipment.id],
+  );
   logger.info({ callback_id: callbackId, shipment_id: shipment.id, ...result }, 'callback processed');
   return 'processed';
+}
+
+async function recordCallbackFailure(id: string, error: string, attempt: number) {
+  await db().query(
+    `UPDATE carrier_callbacks SET error = $2, last_attempt_at = clock_timestamp(), attempt_count = $3
+     WHERE id = $1 AND verified IS TRUE AND processed_at IS NULL`,
+    [id, error, attempt],
+  );
+}
+
+export async function runCallback(id: string, attempt: number, attempts: number) {
+  try {
+    return await processCallback(id);
+  } catch (error) {
+    if (attempt >= attempts) {
+      await recordCallbackFailure(id, error instanceof Error ? error.message : String(error), attempt);
+    }
+    throw error;
+  }
 }
 
 const isUuid = (s: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);

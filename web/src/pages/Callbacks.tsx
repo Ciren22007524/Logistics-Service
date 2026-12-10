@@ -18,12 +18,13 @@ interface Callback {
 
 export function CallbacksPage() {
   const [params, setParams] = useSearchParams();
+  const id = params.get('id') ?? undefined;
   const errorsOnly = params.get('errors') === 'true';
   const { data, error, loading } = useAsync(
-    () => api<{ data: Callback[] }>(`/admin/api/callbacks${qs({ errors: errorsOnly ? 'true' : undefined })}`),
-    [errorsOnly],
+    () => api<{ data: Callback[] }>(`/admin/api/callbacks${qs({ id, errors: errorsOnly ? 'true' : undefined })}`),
+    [id, errorsOnly],
   );
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(id ?? null);
 
   return (
     <div className="stack">
@@ -32,6 +33,7 @@ export function CallbacksPage() {
           <h1>物流商回調</h1>
           <div className="sub">原文先存再處理；驗簽失敗的回調也會保留以便追查</div>
         </div>
+        {id && <Link to="/carrier-callbacks">查看所有回調</Link>}
         <label className="check">
           <input type="checkbox" checked={errorsOnly} onChange={(e) => setParams(e.target.checked ? { errors: 'true' } : {})} />
           只看錯誤

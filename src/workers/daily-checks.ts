@@ -17,21 +17,22 @@ export async function staleAlert(): Promise<Record<string, number>> {
   ];
   const counts: Record<string, number> = {};
   for (const rule of rules) {
-    const r = await db().query<{ id: string; tenant_id: string; external_ref: string }>(
-      `SELECT id, tenant_id, external_ref FROM shipments
-       WHERE status = $1 AND updated_at < now() - $2::interval ORDER BY updated_at LIMIT 50`,
+    const { rows: [batch] } = await db().query<{ n: string; sample: string[] }>(
+      `WITH claimed AS (
+         UPDATE shipments SET stale_alerted_at = now()
+         WHERE status = $1 AND stale_alerted_at IS NULL AND updated_at < now() - $2::interval
+         RETURNING id, updated_at
+       )
+       SELECT (SELECT count(*) FROM claimed) AS n,
+         ARRAY(SELECT id FROM claimed ORDER BY updated_at, id LIMIT 10) AS sample`,
       [rule.status, rule.interval],
     );
-    const total = await db().query<{ n: string }>(
-      'SELECT count(*) AS n FROM shipments WHERE status = $1 AND updated_at < now() - $2::interval',
-      [rule.status, rule.interval],
-    );
-    const n = Number(total.rows[0]?.n ?? 0);
+    const n = Number(batch?.n ?? 0);
     counts[rule.status] = n;
     if (n > 0)
       await alert('stale_shipments', `${n} 筆託運單${rule.label}`, {
         status: rule.status,
-        sample: r.rows.slice(0, 10).map((x) => x.id),
+        sample: batch?.sample ?? [],
       });
   }
   return counts;

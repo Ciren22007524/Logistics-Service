@@ -173,10 +173,14 @@ const ok = crypto.createHmac('sha256', secret).update(rawBody).digest('hex') ===
 - **內建告警**：`health-check` 依 `.env` 的 `ALERT_*` 門檻檢查，同一種告警 30 分鐘內只發一次；寫結構化 log（`alert: true`），設 `ALERT_WEBHOOK_URL` 另外推播（Slack／Discord 相容 JSON）。不用架 Prometheus。
 - **Prometheus**：`docker compose --profile monitoring up -d` → `http://localhost:29090`。規則在 `ops/prometheus/alerts.yml`，門檻與內建告警一致；改規則後跑 `promtool test rules ops/prometheus/alerts.test.yml`。
 - **批次處理**：`npm run ops:retry-failed`（物流商恢復後重送失敗單）、`npm run ops:redeliver-dead`（上游恢復後重送 DEAD webhook）。預設只預覽，加 `--yes` 才執行。
+- **卡單提醒**：同一次狀態停留期間，每筆託運單只發一次 `stale-alert` 通知。
 
 ## 後台（`web/`）
 
 總覽、託運單查詢與篩選、詳細頁（軌跡時間軸、webhook 事件、回調原文、操作紀錄）、取消／重送／重新取標籤、合併列印、MOCK 狀態模擬、建立測試單（含門市地圖選店）、Webhook 重送、租戶／API key／webhook secret 管理、物流商帳號。
+「物流異常」可查詢建單失敗、Webhook 重試用盡、標籤取得失敗及回調異常。標籤在重試用盡後才列入，重取成功後會移出清單。已驗簽且處理重試用盡或未能入列的物流狀態回調可重新排程。其餘回調異常可開啟原始紀錄追查。部署時需先執行資料庫遷移。
+
+託運單列表可勾選最多 500 筆，匯出配送資料 JSON，包含託運單 ID、配送類型、狀態、包裹總重、偏好時段與缺漏欄位。匯出資料為配送規劃前置資料，車輛班次、配送時間窗與道路行車時間由整合端提供。
 
 ## 測試與檢查
 

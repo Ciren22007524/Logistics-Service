@@ -63,7 +63,7 @@ export async function enqueueFetchLabelForce(shipmentId: string): Promise<void> 
   await queue<FetchLabelJob>(QUEUE.fetchLabel).add(
     'label-force',
     { shipmentId },
-    { jobId: `label-force-${shipmentId}-${Date.now()}`, attempts: 3, backoff: { type: 'exponential', delay: 30_000 } },
+    { deduplication: { id: `label-force-${shipmentId}` }, attempts: 3, backoff: { type: 'exponential', delay: 30_000 } },
   );
 }
 
@@ -73,6 +73,23 @@ export async function enqueueCallback(callbackId: string): Promise<void> {
     { callbackId },
     { jobId: `cb-${callbackId}`, attempts: 8, backoff: { type: 'exponential', delay: 10_000 } },
   );
+}
+
+/** 重啟同一個失敗任務。任務已清理時，以固定 ID 補排。 */
+export async function requeueCallback(callbackId: string): Promise<boolean> {
+  const job = await queue<ProcessCallbackJob>(QUEUE.processCallback).getJob(`cb-${callbackId}`);
+  if (!job) {
+    await enqueueCallback(callbackId);
+    return true;
+  }
+  if (!(await job.isFailed())) return false;
+  try {
+    await job.retry('failed', { resetAttemptsMade: true, resetAttemptsStarted: true });
+    return true;
+  } catch (error) {
+    if (await job.isFailed()) throw error;
+    return false;
+  }
 }
 
 export async function enqueuePoll(shipmentId: string, bucket: string): Promise<void> {

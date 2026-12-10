@@ -813,6 +813,40 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     expect((await post(other, { action: 'claim' })).statusCode).toBe(409);
   });
 
+  it('previews a mixed bulk retry and rechecks eligibility when it is queued', async () => {
+    const failed = (await create('bulk-failed', body({
+      recipient: { name: '驗證失敗', phone: '0912345678', address: '台北市中正區1號' },
+    }))).json().id;
+    const pending = (await create('bulk-pending')).json().id;
+    expect(await mod.submit.submitShipment(failed)).toBe('failed');
+    const { rows: [webhook] } = await mod.db.db().query<{ id: string }>(
+      `INSERT INTO outbox_events (tenant_id, event_type, payload, status)
+       VALUES ($1, 'shipment.status_changed', '{"data":{}}', 'DEAD') RETURNING id`,
+      [tenantId],
+    );
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const items = [
+      { kind: 'shipment', id: failed }, { kind: 'webhook', id: webhook!.id },
+      { kind: 'shipment', id: pending }, { kind: 'shipment', id: failed },
+    ];
+    const url = '/admin/api/exceptions/batch-retry';
+    expect((await app.inject({ method: 'POST', url, headers: { cookie }, payload: { mode: 'preview', items } })).statusCode).toBe(403);
+    const run = async (mode: string) => {
+      const response = await app.inject({ method: 'POST', url, headers, payload: { mode, items } });
+      expect(response.statusCode).toBe(200);
+      return response.json().data.map((row: { result: string }) => row.result);
+    };
+    expect(await run('preview')).toEqual(['eligible', 'eligible', 'skipped']);
+    expect((await shipmentRow(failed)).status).toBe('FAILED');
+    await app.inject({ method: 'POST', url: `/admin/api/outbox/${webhook!.id}/redeliver?only_dead=true`, headers });
+    expect(await run('queue')).toEqual(['queued', 'skipped', 'skipped']);
+    expect(await run('queue')).toEqual(['skipped', 'skipped', 'skipped']);
+    expect((await shipmentRow(failed)).status).toBe('CREATED');
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

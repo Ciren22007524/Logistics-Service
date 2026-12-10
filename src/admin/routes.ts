@@ -33,9 +33,10 @@ import {
 import { enqueueFetchLabelForce, requeueCallback } from '../infra/queue/queues.js';
 import { HttpError, badRequest, notFound } from '../lib/errors.js';
 import { toTaipeiIso } from '../lib/time.js';
+import { redeliverWebhook } from '../outbox/redeliver.js';
 import { webhookEnvelope, type OutboxRow } from '../outbox/outbox.js';
 import { registerTrackingReconciliation } from './tracking-reconciliation.js';
-import { registerExceptionCases, validBigintId } from './exception-cases.js';
+import { exceptionTarget, registerExceptionCases, validBigintId } from './exception-cases.js';
 import { registerShippingPerformance } from './shipping-performance.js';
 
 const actorOf = (req: { admin?: { email: string | null; sub: string } }): Actor => ({
@@ -147,6 +148,49 @@ export async function adminRoutes(app: FastifyInstance) {
       data: r.rows.slice(0, limit).map((row) => iso(row, ['last_attempt_at', 'created_at'])),
       has_more: r.rows.length > limit,
     };
+  });
+
+  app.post('/exceptions/batch-retry', async (req) => {
+    const { mode, items } = parseOrThrow(
+      z.object({ mode: z.enum(['preview', 'queue']), items: z.array(exceptionTarget).min(1).max(30) }),
+      req.body,
+    );
+    const unique = [...new Map(items.map((item) => [`${item.kind}:${item.id}`, item])).values()];
+    if (mode === 'preview') {
+      const { rows } = await db().query<{ kind: string; id: string; eligible: boolean }>(
+        `SELECT 'shipment' AS kind, id::text, status = 'FAILED' AS eligible FROM shipments WHERE id = ANY($1::uuid[])
+         UNION ALL
+         SELECT 'webhook', id::text, status = 'DEAD' FROM outbox_events WHERE id = ANY($2::bigint[])`,
+        [unique.filter((item) => item.kind === 'shipment').map((item) => item.id),
+          unique.filter((item) => item.kind === 'webhook').map((item) => item.id)],
+      );
+      const matched = new Map(rows.map((row) => [`${row.kind}:${row.id}`, row.eligible]));
+      return {
+        data: unique.map((item) => {
+          const eligible = matched.get(`${item.kind}:${item.id}`);
+          return { ...item, result: eligible ? 'eligible' : 'skipped',
+            reason: eligible ? null : eligible === undefined ? '找不到來源紀錄' : '目前狀態不符合重試條件' };
+        }),
+      };
+    }
+
+    const actor = actorOf(req);
+    const data = [];
+    for (const item of unique) {
+      try {
+        if (item.kind === 'shipment') await retryShipment(item.id, actor, true);
+        else await redeliverWebhook(item.id, actor.id, true);
+        data.push({ ...item, result: 'queued', reason: null });
+      } catch (error) {
+        if (error instanceof HttpError && [404, 409].includes(error.statusCode)) {
+          data.push({ ...item, result: 'skipped', reason: error.message });
+        } else {
+          req.log.error({ err: error, ...item }, 'batch exception retry failed');
+          data.push({ ...item, result: 'error', reason: '無法確認排程結果，請重新整理確認狀態' });
+        }
+      }
+    }
+    return { data };
   });
 
   // ---------------- shipments ----------------
@@ -359,24 +403,9 @@ export async function adminRoutes(app: FastifyInstance) {
 
   /** 手動重送 webhook（DEAD 或 SENT 都可） */
   app.post<{ Params: { id: string } }>('/outbox/:id/redeliver', async (req) => {
-    if (!/^\d+$/.test(req.params.id)) throw notFound('event');
+    if (!validBigintId(req.params.id)) throw notFound('event');
     const { only_dead } = parseOrThrow(z.object({ only_dead: z.literal('true').optional() }), req.query);
-    await tx(async (c) => {
-      const r = await c.query<{ tenant_id: string }>(
-        `UPDATE outbox_events SET status = 'PENDING', attempt_count = 0, next_retry_at = now(),
-           last_error = NULL, last_attempt_at = NULL
-         WHERE id = $1 AND (NOT $2::boolean OR status = 'DEAD') RETURNING tenant_id`,
-        [req.params.id, only_dead === 'true'],
-      );
-      const event = r.rows[0];
-      if (!event) {
-        if (only_dead && (await c.query('SELECT 1 FROM outbox_events WHERE id = $1', [req.params.id])).rowCount) {
-          throw new HttpError(409, 'event_not_dead', '此事件已離開重試用盡狀態，請重新整理');
-        }
-        throw notFound('event');
-      }
-      await audit(c, { tenant_id: event.tenant_id, actor: actorOf(req).id, action: 'outbox.redeliver', detail: { event_id: req.params.id } });
-    });
+    await redeliverWebhook(req.params.id, actorOf(req).id, only_dead === 'true');
     return { ok: true };
   });
 

@@ -387,11 +387,11 @@ export async function cancelShipment(shipmentId: string, actor: Actor): Promise<
 }
 
 /** 失敗單重新送出：FAILED → CREATED，清除錯誤後重新排程 */
-export async function retryShipment(shipmentId: string, actor: Actor): Promise<ShipmentRow> {
+export async function retryShipment(shipmentId: string, actor: Actor, strict = false): Promise<ShipmentRow> {
   const updated = await tx(async (c) => {
     const s = await lockShipment(c, shipmentId);
     if (!s) throw new HttpError(404, 'not_found', 'shipment not found');
-    if (s.status === 'CREATED') return s;
+    if (s.status === 'CREATED' && !strict) return s;
     if (!RETRYABLE.includes(s.status)) throw new HttpError(409, 'not_retryable', `狀態 ${s.status} 不能重新送出`);
     const r = await c.query<ShipmentRow>(
       `UPDATE shipments SET status = 'CREATED', last_error = NULL, attempt_count = 0, stale_alerted_at = NULL, updated_at = now()

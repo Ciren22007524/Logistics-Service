@@ -7,7 +7,7 @@ import { toTaipeiIso } from '../lib/time.js';
 
 export const validBigintId = (id: string) => /^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n;
 
-const caseParams = z.discriminatedUnion('kind', [
+export const exceptionTarget = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('shipment'), id: z.string().uuid().transform((id) => id.toLowerCase()) }),
   z.object({ kind: z.literal('webhook'), id: z.string().refine(validBigintId) }),
 ]);
@@ -23,7 +23,7 @@ const SOURCES = {
 
 export function registerExceptionCases(app: FastifyInstance) {
   app.get('/exceptions/:kind/:id/activity', async (req) => {
-    const { kind, id } = parseOrThrow(caseParams, req.params);
+    const { kind, id } = parseOrThrow(exceptionTarget, req.params);
     const { offset } = parseOrThrow(
       z.object({ offset: z.coerce.number().int().min(0).max(2147483647).default(0) }),
       req.query,
@@ -54,7 +54,7 @@ export function registerExceptionCases(app: FastifyInstance) {
   });
 
   app.post('/exceptions/:kind/:id/activity', async (req) => {
-    const { kind, id } = parseOrThrow(caseParams, req.params);
+    const { kind, id } = parseOrThrow(exceptionTarget, req.params);
     const change = parseOrThrow(caseAction, req.body);
     const admin = req.admin!;
     const actorName = admin.name || admin.email || admin.sub;

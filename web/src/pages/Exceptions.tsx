@@ -96,6 +96,60 @@ function CaseActivity({ item, onClose }: { item: ExceptionItem; onClose: () => v
   );
 }
 
+type BatchResult = Pick<ExceptionItem, 'id' | 'kind'> & {
+  result: 'eligible' | 'queued' | 'skipped' | 'error';
+  reason: string | null;
+};
+
+const BATCH_RESULT = { eligible: '可重試', queued: '已排程', skipped: '已略過', error: '待確認' };
+const itemKey = ({ id, kind }: Pick<ExceptionItem, 'id' | 'kind'>) => `${kind}:${id}`;
+
+function BatchRetry({ selected, onDone }: { selected: ExceptionItem[]; onDone: () => void }) {
+  const action = useAction();
+  const [result, setResult] = useState<BatchResult[] | null>(null);
+  const [executed, setExecuted] = useState(false);
+  if (selected.length === 0) return null;
+  const labels = new Map(selected.map((item) => [itemKey(item), item.kind === 'webhook' ? `evt_${item.id}` : item.external_ref ?? item.id]));
+  const eligible = result?.filter((item) => item.result === 'eligible') ?? [];
+  const run = async (mode: 'preview' | 'queue') => {
+    const items = (mode === 'preview' ? selected : eligible).map(({ id, kind }) => ({ id, kind }));
+    if (await action.run(async () => {
+      const response = await api<{ data: BatchResult[] }>('/admin/api/exceptions/batch-retry', {
+        method: 'POST', json: { mode, items },
+      });
+      setResult((previous) => mode === 'preview' ? response.data : [
+        ...response.data,
+        ...(previous?.filter((item) => item.result === 'skipped') ?? []),
+      ]);
+      setExecuted(mode === 'queue');
+    }) && mode === 'queue') onDone();
+  };
+
+  return (
+    <section className="card stack" aria-label="批次重試">
+      <div className="row">
+        <strong>已選取 {selected.length} 筆</strong>
+        <button disabled={action.busy} onClick={() => void run('preview')}>預覽批次重試</button>
+        {result && !executed && (
+          <button className="primary" disabled={action.busy || eligible.length === 0} onClick={() => void run('queue')}>
+            確認排程 {eligible.length} 筆
+          </button>
+        )}
+      </div>
+      {action.view}
+      {result && (
+        <ul>
+          {result.map((item) => (
+            <li key={itemKey(item)}>
+              {labels.get(itemKey(item))} · {BATCH_RESULT[item.result]}{item.reason && ` · ${item.reason}`}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 const PAGE_SIZE = 30;
 
 export function ExceptionsPage() {
@@ -103,6 +157,7 @@ export function ExceptionsPage() {
   const [page, setPage] = useState(0);
   const [assignment, setAssignment] = useState<Assignment>('');
   const [activity, setActivity] = useState<ExceptionItem | null>(null);
+  const [selection, setSelection] = useState<ExceptionItem[]>([]);
   const { data, error, loading, reload } = useAsync(
     () => api<{ data: ExceptionItem[]; has_more: boolean }>(
       `/admin/api/exceptions${qs({ kind, assignment, offset: String(page * PAGE_SIZE), limit: String(PAGE_SIZE) })}`,
@@ -153,6 +208,7 @@ export function ExceptionsPage() {
               setKind(event.target.value as Kind | '');
               setPage(0);
               setActivity(null);
+              setSelection([]);
               action.setMessage(null);
             }}
           >
@@ -167,6 +223,7 @@ export function ExceptionsPage() {
               setAssignment(event.target.value as Assignment);
               setPage(0);
               setActivity(null);
+              setSelection([]);
               action.setMessage(null);
             }}
           >
@@ -180,6 +237,7 @@ export function ExceptionsPage() {
       </div>
       <ErrorBox error={error} />
       <div aria-live="polite">{action.view}</div>
+      <BatchRetry key={selection.map(itemKey).join(',')} selected={selection} onDone={reload} />
       {activity && <CaseActivity key={activity.case_id} item={activity} onClose={() => setActivity(null)} />}
       {loading ? <Loading /> : !error && data && (
         <>
@@ -187,6 +245,7 @@ export function ExceptionsPage() {
             <table>
               <thead>
                 <tr>
+                  <th>批次</th>
                   <th>異常</th>
                   <th>租戶／託運單</th>
                   <th>最近失敗原因</th>
@@ -196,7 +255,22 @@ export function ExceptionsPage() {
               </thead>
               <tbody>
                 {data.data.map((item) => (
-                  <tr key={`${item.kind}:${item.id}`}>
+                  <tr key={itemKey(item)}>
+                    <td>
+                      {item.case_state === 'open' && item.can_retry && (
+                        <input
+                          type="checkbox"
+                          aria-label={`選取 ${item.kind === 'webhook' ? `evt_${item.id}` : item.external_ref ?? item.id}`}
+                          checked={selection.some((selected) => itemKey(selected) === itemKey(item))}
+                          onChange={(event) => {
+                            const checked = event.currentTarget.checked;
+                            setSelection((selected) => checked
+                              ? [...selected, item]
+                              : selected.filter((entry) => itemKey(entry) !== itemKey(item)));
+                          }}
+                        />
+                      )}
+                    </td>
                     <td>
                       <Badge tone={item.case_state === 'recovered' ? 'ok' : item.case_state === 'pending' ? 'info' : 'danger'}>{ITEMS[item.kind].title}</Badge>
                       {item.case_id && item.case_state && <div>{STATE[item.case_state]}</div>}
@@ -238,16 +312,16 @@ export function ExceptionsPage() {
                   </tr>
                 ))}
                 {data.data.length === 0 && (
-                  <tr><td colSpan={5} className="muted">此頁沒有符合條件的異常</td></tr>
+                  <tr><td colSpan={6} className="muted">此頁沒有符合條件的異常</td></tr>
                 )}
               </tbody>
             </table>
           </div>
           {(page > 0 || data.has_more) && (
             <div className="row">
-              <button disabled={page === 0 || action.busy} onClick={() => setPage(page - 1)}>上一頁</button>
+              <button disabled={page === 0 || action.busy} onClick={() => { setSelection([]); setPage(page - 1); }}>上一頁</button>
               <span>第 {page + 1} 頁</span>
-              <button disabled={!data.has_more || action.busy} onClick={() => setPage(page + 1)}>下一頁</button>
+              <button disabled={!data.has_more || action.busy} onClick={() => { setSelection([]); setPage(page + 1); }}>下一頁</button>
             </div>
           )}
         </>

@@ -43,6 +43,7 @@ import { registerTrackingReconciliation } from './tracking-reconciliation.js';
 import { exceptionTarget, registerExceptionCases, validBigintId } from './exception-cases.js';
 import { registerShippingPerformance } from './shipping-performance.js';
 import { registerShipmentImport } from './shipment-import.js';
+import { registerReturnReceipts } from './return-receipts.js';
 import { registerAdminTrackingLinks } from '../api/tracking-link.js';
 
 const actorOf = (req: { admin?: { email: string | null; sub: string } }): Actor => ({
@@ -68,6 +69,7 @@ export async function adminRoutes(app: FastifyInstance) {
   registerExceptionCases(app);
   registerShipmentImport(app, actorOf);
   registerAdminTrackingLinks(app, actorOf);
+  registerReturnReceipts(app, actorOf);
 
   app.get('/dashboard', async () => {
     const [byStatus, outbox, callbacks, recentFailed] = await Promise.all([

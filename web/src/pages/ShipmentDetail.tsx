@@ -79,6 +79,9 @@ export function ShipmentDetailPage() {
         </div>
         <div className="row">
           <button onClick={reload}>重新整理</button>
+          {(s.status === 'RETURNING' || s.status === 'RETURNED') && (
+            <Link className="btn" to={`/returns?q=${s.id}`}>查看退件收回</Link>
+          )}
           {s.label_available && (
             <a className="btn" href={`/admin/api/shipments/${s.id}/label`} target="_blank" rel="noreferrer">
               查看標籤

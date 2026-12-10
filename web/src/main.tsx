@@ -10,6 +10,7 @@ import { LoginPage } from './pages/Login';
 import { NewShipmentPage, StoreSelectedPage } from './pages/NewShipment';
 import { OutboxPage } from './pages/Outbox';
 import { PublicTrackingPage } from './pages/PublicTracking';
+import { ReturnReceiptsPage } from './pages/ReturnReceipts';
 import { ShipmentDetailPage } from './pages/ShipmentDetail';
 import { ShipmentImportPage } from './pages/ShipmentImport';
 import { ShipmentsPage } from './pages/Shipments';
@@ -56,6 +57,7 @@ function Layout({ me }: { me: Me }) {
           <NavLink to="/" end>總覽</NavLink>
           <NavLink to="/shipments">託運單</NavLink>
           <NavLink to="/exceptions">物流異常</NavLink>
+          <NavLink to="/returns">退件收回</NavLink>
           <NavLink to="/tracking-reconciliation">追蹤差異</NavLink>
           <NavLink to="/reports/shipping-performance">配送時效</NavLink>
           <NavLink to="/shipments/new">建立測試單</NavLink>
@@ -95,6 +97,7 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/" element={<DashboardPage />} />
           <Route path="/shipments" element={<ShipmentsPage />} />
           <Route path="/exceptions" element={<ExceptionsPage />} />
+          <Route path="/returns" element={<ReturnReceiptsPage />} />
           <Route path="/tracking-reconciliation" element={<TrackingReconciliationPage />} />
           <Route path="/reports/shipping-performance" element={<ShippingPerformancePage />} />
           <Route path="/shipments/new" element={<NewShipmentPage />} />

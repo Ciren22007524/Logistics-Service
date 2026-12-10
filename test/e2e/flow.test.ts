@@ -1151,6 +1151,78 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     }
   });
 
+  it('records one warehouse receipt after the carrier returns the shipment', async () => {
+    const id = (await create('return-receipt', body({ external_ref: 'RETURN-RECEIPT-CHECK' }))).json().id;
+    await mod.submit.submitShipment(id);
+    await mod.label.fetchLabel(id);
+    const trackingNumber = (await shipmentRow(id)).tracking_number!;
+    const list = '/admin/api/returns';
+    const receive = `${list}/${id}/receive`;
+    expect((await app.inject({ url: list })).statusCode).toBe(401);
+    const loginAs = async (second = false) => {
+      const login = await app.inject({ url: '/auth/login' });
+      const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+      if (second) {
+        const key = `sess:${cookie.split('=')[1]}`;
+        const session = JSON.parse((await mod.redis.redis().get(key))!);
+        await mod.redis.redis().set(key, JSON.stringify({ ...session, sub: 'warehouse-second', name: '倉管乙', email: 'warehouse2@localhost' }), 'KEEPTTL');
+      }
+      const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+      return { cookie, 'x-csrf-token': me.json().csrf_token };
+    };
+    const [first, second] = await Promise.all([loginAs(), loginAs(true)]);
+    const post = (headers: typeof first, note: string) => app.inject({
+      method: 'POST', url: receive, headers, payload: { note },
+    });
+    const find = async (state: string, q = 'receipt-check') => {
+      const response = await app.inject({
+        url: `${list}?${new URLSearchParams({ state, q, tenant_id: tenantId })}`, headers: first,
+      });
+      expect(response.statusCode).toBe(200);
+      return response.json().data;
+    };
+    expect((await app.inject({ method: 'POST', url: receive, headers: { cookie: first.cookie } })).statusCode).toBe(403);
+    expect((await post(first, '')).statusCode).toBe(409);
+    expect(await find('pending')).toEqual([]);
+
+    const progress = async (code: string, time: Date) => {
+      expect((await sendMockCallback(trackingNumber, code, time.toISOString())).statusCode).toBe(200);
+      await processPendingCallbacks();
+    };
+    const base = Math.floor(Date.now() / 1000) * 1000;
+    await progress('M10', new Date(base - 3000));
+    await progress('M60', new Date(base - 2000));
+    expect(await find('returning', trackingNumber)).toEqual([expect.objectContaining({
+      id, carrier_status: 'RETURNING', received_at: null,
+    })]);
+    expect((await post(first, '尚未收回')).statusCode).toBe(409);
+
+    const returned = new Date(base - 1000);
+    await progress('M70', returned);
+    const pending = await find('pending', id);
+    expect(pending).toEqual([expect.objectContaining({ id, carrier_status: 'RETURNED', received_at: null })]);
+    expect(Date.parse(pending[0].carrier_updated_at)).toBe(returned.getTime());
+    const outboxCount = async () => (await mod.db.db().query('SELECT count(*) FROM outbox_events')).rows[0].count;
+    const before = await outboxCount();
+    const results = await Promise.all([post(first, '倉庫甲確認'), post(second, '倉庫乙確認')]);
+    expect(results.map((result) => result.statusCode).sort()).toEqual([200, 201]);
+    const confirmed = results.find((result) => result.statusCode === 201)!.json();
+    expect(confirmed).toMatchObject({ replayed: false, receipt: { shipment_id: id, received_at: expect.any(String) } });
+    expect(results.find((result) => result.statusCode === 200)!.json()).toEqual({ replayed: true, receipt: confirmed.receipt });
+    expect(await find('pending')).toEqual([]);
+    expect(await find('received')).toEqual([expect.objectContaining({
+      id, carrier_status: 'RETURNED', received_at: confirmed.receipt.received_at,
+      received_by: confirmed.receipt.received_by, note: confirmed.receipt.note,
+    })]);
+    expect((await shipmentRow(id)).status).toBe('RETURNED');
+    expect(await outboxCount()).toBe(before);
+    const audit = await mod.db.db().query(
+      "SELECT 1 FROM audit_logs WHERE action = 'shipment.return_received' AND target_id = $1",
+      [id],
+    );
+    expect(audit.rowCount).toBe(1);
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

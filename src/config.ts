@@ -86,6 +86,29 @@ const schema = z.object({
   SUBMIT_MAX_ATTEMPTS: z.coerce.number().int().default(6),
   WEBHOOK_TIMEOUT_MS: z.coerce.number().int().default(10_000),
   OUTBOX_POLL_MS: z.coerce.number().int().default(2_000),
+  // --- 監控與告警（docs/operations.md） ---
+  /** /metrics 的 Bearer token；production 沒設就不開放 /metrics */
+  METRICS_TOKEN: z.string().optional(),
+  /** 獨立 Worker 程序的 /metrics 連接埠（API 用自己的 PORT）；0 = 不開 */
+  WORKER_METRICS_PORT: z.coerce.number().int().default(4311),
+  /** 內建告警檢查的排程 */
+  HEALTH_CHECK_CRON: z.string().default('*/5 * * * *'),
+  /** 同一種告警在這段時間內只發一次 */
+  ALERT_COOLDOWN_MINUTES: z.coerce.number().default(30),
+  /** 最近 1 小時建單失敗率門檻；樣本數少於 ALERT_SUBMIT_MIN_SAMPLES 不判斷 */
+  ALERT_SUBMIT_FAILURE_RATIO: z.coerce.number().default(0.2),
+  ALERT_SUBMIT_MIN_SAMPLES: z.coerce.number().int().default(10),
+  /** webhook 堆積：到期未送的筆數、或最舊等待秒數，任一超過就告警 */
+  ALERT_OUTBOX_DUE_COUNT: z.coerce.number().int().default(100),
+  ALERT_OUTBOX_DUE_SECONDS: z.coerce.number().default(300),
+  /** 回調：最舊未處理秒數、最近 15 分鐘 p95 延遲秒數、每小時驗簽失敗數 */
+  ALERT_CALLBACK_BACKLOG_SECONDS: z.coerce.number().default(600),
+  ALERT_CALLBACK_P95_SECONDS: z.coerce.number().default(120),
+  ALERT_CALLBACK_REJECTED_PER_HOUR: z.coerce.number().int().default(20),
+  /** 任一佇列 waiting＋delayed 的任務數 */
+  ALERT_QUEUE_WAITING: z.coerce.number().int().default(500),
+  /** 卡在 CREATED 超過 10 分鐘的託運單數 */
+  ALERT_STUCK_CREATED: z.coerce.number().int().default(10),
   /** 告警另外 POST 到這裡（Slack／Discord 相容的 JSON {text}）；未設定只寫 log */
   ALERT_WEBHOOK_URL: z.string().url().optional(),
   /** 允許 MOCK 物流商（本機模擬）；production 預設關閉 */

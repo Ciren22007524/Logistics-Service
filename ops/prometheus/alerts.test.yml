@@ -1,0 +1,145 @@
+# 告警規則的單元測試：promtool test rules ops/prometheus/alerts.test.yml
+# 用假的時間序列驗證 alerts.yml 在該發的時候發、不該發的時候不發（含 for 等待時間）。
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 建單失敗率：比例超標且樣本 >= 10，持續 5 分鐘才發
+  - interval: 1m
+    input_series:
+      - series: logistics_shipment_submit_failure_ratio{job="logistics-api"}
+        values: '0.5x10'
+      - series: logistics_shipments_submitted_last_hour{job="logistics-api"}
+        values: '6x10'
+      - series: logistics_shipments_failed_last_hour{job="logistics-api"}
+        values: '6x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LogisticsSubmitFailureRatioHigh
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LogisticsSubmitFailureRatioHigh
+        exp_alerts:
+          - exp_labels: { severity: critical, job: logistics-api }
+            exp_annotations:
+              summary: '建單失敗率 50%（最近 1 小時）'
+              runbook: docs/operations.md#submit_failure_ratio
+
+  # 樣本太少（4 筆）就算全失敗也不發
+  - interval: 1m
+    input_series:
+      - series: logistics_shipment_submit_failure_ratio{job="logistics-api"}
+        values: '1x10'
+      - series: logistics_shipments_submitted_last_hour{job="logistics-api"}
+        values: '0x10'
+      - series: logistics_shipments_failed_last_hour{job="logistics-api"}
+        values: '4x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LogisticsSubmitFailureRatioHigh
+        exp_alerts: []
+
+  # webhook 堆積：等待時間超過 300 秒（筆數不多）也算；排程重試中的 PENDING 不影響
+  - interval: 1m
+    input_series:
+      - series: logistics_outbox_due{job="logistics-api"}
+        values: '3x10'
+      - series: logistics_outbox_oldest_due_seconds{job="logistics-api"}
+        values: '400x10'
+      - series: logistics_outbox_dead{job="logistics-api"}
+        values: '0 0 0 2x7'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LogisticsOutboxBacklog
+        exp_alerts:
+          - exp_labels: { severity: critical, job: logistics-api }
+            exp_annotations:
+              summary: 'Webhook 堆積：400'
+              runbook: docs/operations.md#outbox_backlog
+      - eval_time: 2m
+        alertname: LogisticsOutboxDead
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: LogisticsOutboxDead
+        exp_alerts:
+          - exp_labels: { severity: warning, job: logistics-api }
+            exp_annotations:
+              summary: '2 筆 webhook 重試用盡，上游沒收到'
+              runbook: docs/operations.md#outbox_dead
+
+  # 佇列積壓：waiting + delayed 加總，按佇列分開
+  - interval: 1m
+    input_series:
+      - series: logistics_queue_jobs{job="logistics-api",queue="submit-shipment",state="waiting"}
+        values: '300x15'
+      - series: logistics_queue_jobs{job="logistics-api",queue="submit-shipment",state="delayed"}
+        values: '250x15'
+      - series: logistics_queue_jobs{job="logistics-api",queue="submit-shipment",state="failed"}
+        values: '9000x15'
+      - series: logistics_queue_jobs{job="logistics-api",queue="fetch-label",state="waiting"}
+        values: '10x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogisticsQueueBacklog
+        exp_alerts:
+          - exp_labels: { severity: warning, queue: submit-shipment }
+            exp_annotations:
+              summary: '佇列 submit-shipment 積壓 550 筆'
+              runbook: docs/operations.md#queue_backlog
+
+  # 物流商 API 錯誤比例（只有 Prometheus 有）：持續 10 分鐘 > 30%
+  - interval: 1m
+    input_series:
+      - series: logistics_carrier_requests_total{job="logistics-worker",carrier="ECPAY_CVS",operation="createShipment",outcome="ok"}
+        values: '0+6x30'
+      - series: logistics_carrier_requests_total{job="logistics-worker",carrier="ECPAY_CVS",operation="createShipment",outcome="retryable"}
+        values: '0+4x30'
+      - series: logistics_carrier_requests_total{job="logistics-worker",carrier="MOCK",operation="createShipment",outcome="ok"}
+        values: '0+10x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LogisticsCarrierErrorRate
+        exp_alerts:
+          - exp_labels: { severity: warning, carrier: ECPAY_CVS }
+            exp_annotations:
+              summary: 'ECPAY_CVS API 錯誤比例 40%'
+              runbook: docs/operations.md#submit_failure_ratio
+
+  # 回調積壓與延遲、業務指標失效、API 掛掉
+  - interval: 1m
+    input_series:
+      - series: logistics_callbacks_oldest_unprocessed_seconds{job="logistics-api"}
+        values: '700x10'
+      - series: logistics_callback_latency_p95_seconds{job="logistics-api"}
+        values: '30x15'
+      - series: logistics_business_metrics_up{job="logistics-api"}
+        values: '1 1 0x10'
+      - series: up{job="logistics-api"}
+        values: '1 0x5'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LogisticsCallbackBacklog
+        exp_alerts:
+          - exp_labels: { severity: critical, job: logistics-api }
+            exp_annotations:
+              summary: '物流商回調未處理，最舊已等 11m 40s'
+              runbook: docs/operations.md#callback_backlog
+      - eval_time: 12m
+        alertname: LogisticsCallbackLatencyHigh
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: LogisticsBusinessMetricsDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: logistics-api }
+            exp_annotations:
+              summary: '業務指標抓不到：資料庫或 Redis 可能掛了'
+              runbook: docs/operations.md#infra_down
+      - eval_time: 3m
+        alertname: LogisticsApiDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: logistics-api }
+            exp_annotations:
+              summary: '物流後端 /metrics 連不到'
+              runbook: docs/operations.md#infra_down

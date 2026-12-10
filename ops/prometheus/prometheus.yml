@@ -1,0 +1,27 @@
+# Prometheus 抓取設定（docker compose --profile monitoring 會掛載這個目錄）。
+# 物流後端與 Worker 跑在主機上（npm run dev／npm start）時，容器內用 host.docker.internal 連回主機。
+# 設了 METRICS_TOKEN 的話：把 token 寫進同目錄的 metrics-token 檔（已被 .gitignore 忽略），再打開下面兩處 authorization。
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  # API：HTTP 指標＋業務指標（堆積、延遲、失敗率）
+  - job_name: logistics-api
+    metrics_path: /metrics
+    # authorization:
+    #   credentials_file: /etc/prometheus/metrics-token
+    static_configs:
+      - targets: ['host.docker.internal:4310']
+
+  # 獨立 Worker（RUN_WORKER=false 分開部署時）：物流商 API、webhook 投遞、建單結果的計數
+  # Worker 跑在 API 程序內時這個目標會是 down，屬正常；可刪掉這段
+  - job_name: logistics-worker
+    metrics_path: /metrics
+    # authorization:
+    #   credentials_file: /etc/prometheus/metrics-token
+    static_configs:
+      - targets: ['host.docker.internal:4311']

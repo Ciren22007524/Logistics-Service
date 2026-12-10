@@ -1,4 +1,5 @@
 import { Queue } from 'bullmq';
+import type { Redis } from 'ioredis';
 import { newRedisConnection } from '../redis.js';
 
 export const QUEUE = {
@@ -15,12 +16,16 @@ export interface ProcessCallbackJob { callbackId: string }
 export interface PollTrackingJob { shipmentId: string }
 
 const queues = new Map<string, Queue>();
+/** 我們自己建給 Queue 用的 Redis 連線；BullMQ 不會關掉外部傳入的連線，要自己關 */
+const connections: Redis[] = [];
 
 export function queue<T = unknown>(name: string): Queue<T> {
   let q = queues.get(name);
   if (!q) {
+    const connection = newRedisConnection();
+    connections.push(connection);
     q = new Queue(name, {
-      connection: newRedisConnection(),
+      connection,
       defaultJobOptions: { removeOnComplete: 1000, removeOnFail: 5000 },
     });
     queues.set(name, q);
@@ -81,4 +86,6 @@ export async function enqueuePoll(shipmentId: string, bucket: string): Promise<v
 export async function closeQueues(): Promise<void> {
   await Promise.all([...queues.values()].map((q) => q.close()));
   queues.clear();
+  // 沒關的話程序不會結束（一次性指令會卡住）
+  await Promise.all(connections.splice(0).map((c) => c.quit().catch(() => c.disconnect())));
 }

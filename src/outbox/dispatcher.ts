@@ -3,6 +3,7 @@ import { hmacSha256 } from '../infra/crypto/secrets.js';
 import { tx } from '../infra/db/pool.js';
 import { alert } from '../lib/alert.js';
 import { logger } from '../lib/logger.js';
+import { webhookDeliveries } from '../metrics/registry.js';
 import { nextRetryDelaySeconds, webhookEnvelope, type OutboxRow } from './outbox.js';
 
 /** 上游驗簽：X-Signature = hex(HMAC-SHA256(raw body, webhook_secret)) */
@@ -45,6 +46,7 @@ export async function dispatchBatch(limit = 20, fetchImpl: typeof fetch = fetch)
           [row.id],
         );
         stats.skipped++;
+        webhookDeliveries.inc({ outcome: 'skipped' });
         continue;
       }
       const body = JSON.stringify(webhookEnvelope(row));
@@ -78,6 +80,7 @@ export async function dispatchBatch(limit = 20, fetchImpl: typeof fetch = fetch)
           [row.id, attempts],
         );
         stats.sent++;
+        webhookDeliveries.inc({ outcome: 'sent' });
         continue;
       }
       const delay = nextRetryDelaySeconds(attempts);
@@ -88,6 +91,7 @@ export async function dispatchBatch(limit = 20, fetchImpl: typeof fetch = fetch)
           error,
         ]);
         stats.dead++;
+        webhookDeliveries.inc({ outcome: 'dead' });
         await alert('webhook_dead', `Webhook 投遞重試用盡：evt_${row.id}`, {
           tenant_id: row.tenant_id,
           event_type: row.event_type,
@@ -100,6 +104,7 @@ export async function dispatchBatch(limit = 20, fetchImpl: typeof fetch = fetch)
           [row.id, attempts, error, delay],
         );
         stats.failed++;
+        webhookDeliveries.inc({ outcome: 'failed' });
         logger.warn({ event_id: row.id, attempts, error, retry_in_s: delay }, 'webhook delivery failed');
       }
     }

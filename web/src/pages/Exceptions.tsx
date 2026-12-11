@@ -33,6 +33,9 @@ interface ExceptionItem {
   case_state: keyof typeof STATE | null;
   owner_name: string | null;
   is_mine: boolean;
+  is_overdue: boolean;
+  last_follow_up_at: string | null;
+  attention_since: string | null;
 }
 
 interface ActivityItem {
@@ -43,7 +46,11 @@ interface ActivityItem {
   created_at: string;
 }
 
-function CaseActivity({ item, onClose }: { item: ExceptionItem; onClose: () => void }) {
+function CaseActivity({ item, onClose, onRecorded }: {
+  item: ExceptionItem;
+  onClose: () => void;
+  onRecorded: () => void;
+}) {
   const [page, setPage] = useState(0);
   const [note, setNote] = useState('');
   const action = useAction();
@@ -56,6 +63,7 @@ function CaseActivity({ item, onClose }: { item: ExceptionItem; onClose: () => v
     event.preventDefault();
     if (await action.run(() => api(path, { method: 'POST', json: { action: 'note', note } }), '已儲存備註')) {
       setNote('');
+      onRecorded();
       if (page === 0) reload();
       else setPage(0);
     }
@@ -156,13 +164,15 @@ export function ExceptionsPage() {
   const [kind, setKind] = useState<Kind | ''>('');
   const [page, setPage] = useState(0);
   const [assignment, setAssignment] = useState<Assignment>('');
+  const [overdue, setOverdue] = useState(false);
   const [activity, setActivity] = useState<ExceptionItem | null>(null);
   const [selection, setSelection] = useState<ExceptionItem[]>([]);
   const { data, error, loading, reload } = useAsync(
-    () => api<{ data: ExceptionItem[]; has_more: boolean }>(
-      `/admin/api/exceptions${qs({ kind, assignment, offset: String(page * PAGE_SIZE), limit: String(PAGE_SIZE) })}`,
+    () => api<{ data: ExceptionItem[]; has_more: boolean; overdue_hours: number }>(
+      `/admin/api/exceptions${qs({ kind, assignment, overdue: overdue ? 'true' : undefined,
+        offset: String(page * PAGE_SIZE), limit: String(PAGE_SIZE) })}`,
     ),
-    [kind, page, assignment],
+    [kind, page, assignment, overdue],
   );
   const action = useAction();
 
@@ -186,7 +196,7 @@ export function ExceptionsPage() {
     );
     if (!ok) return;
     setActivity(null);
-    if (item.is_mine && assignment !== 'mine') {
+    if (item.is_mine && assignment !== 'mine' && !overdue) {
       setAssignment('mine');
       setPage(0);
       return;
@@ -232,13 +242,27 @@ export function ExceptionsPage() {
             <option value="mine">我的案件</option>
             <option value="tracked">有處理紀錄</option>
           </select>
+          <label className="check">
+            <input type="checkbox" aria-label="只看逾時" checked={overdue} disabled={loading || action.busy}
+              onChange={(event) => {
+                setOverdue(event.target.checked);
+                setPage(0);
+                setActivity(null);
+                setSelection([]);
+                action.setMessage(null);
+              }} />
+            只看逾時{data && `（${data.overdue_hours} 小時）`}
+          </label>
           <button disabled={loading || action.busy} onClick={() => { setActivity(null); reload(); }}>重新整理</button>
         </div>
       </div>
       <ErrorBox error={error} />
       <div aria-live="polite">{action.view}</div>
       <BatchRetry key={selection.map(itemKey).join(',')} selected={selection} onDone={reload} />
-      {activity && <CaseActivity key={activity.case_id} item={activity} onClose={() => setActivity(null)} />}
+      {activity && <CaseActivity key={activity.case_id} item={activity} onClose={() => setActivity(null)} onRecorded={() => {
+        if (overdue) setSelection((current) => current.filter((item) => itemKey(item) !== itemKey(activity)));
+        reload();
+      }} />}
       {loading ? <Loading /> : !error && data && (
         <>
           <div className="table-wrap">
@@ -274,6 +298,7 @@ export function ExceptionsPage() {
                     <td>
                       <Badge tone={item.case_state === 'recovered' ? 'ok' : item.case_state === 'pending' ? 'info' : 'danger'}>{ITEMS[item.kind].title}</Badge>
                       {item.case_id && item.case_state && <div>{STATE[item.case_state]}</div>}
+                      {item.is_overdue && <Badge tone="warn">跟進逾時</Badge>}
                       <div className="mono">{item.description}</div>
                       {item.kind === 'callback' && <Link to={`/carrier-callbacks?id=${item.id}`}>回調 #{item.id}</Link>}
                       {item.kind === 'webhook' && <div className="muted mono">evt_{item.id}</div>}
@@ -292,6 +317,11 @@ export function ExceptionsPage() {
                     </td>
                     <td>
                       {item.owner_name && <div>{item.owner_name}{item.is_mine && '（我）'}</div>}
+                      {item.last_follow_up_at ? (
+                        <div className="muted">最後跟進 <Time value={item.last_follow_up_at} /></div>
+                      ) : item.attention_since && (
+                        <div className="muted">待跟進自 <Time value={item.attention_since} /></div>
+                      )}
                       <div className="row">
                       {item.case_state === 'open' && !item.owner_name && (
                         <button className="small" disabled={action.busy} onClick={() => void updateOwnership(item, 'claim')}>認領</button>

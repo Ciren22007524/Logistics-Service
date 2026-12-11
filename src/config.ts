@@ -75,6 +75,8 @@ const schema = z.object({
   AUTH_DEV_BYPASS: bool,
   SESSION_TTL_SECONDS: z.coerce.number().int().default(8 * 3600),
 
+  EXCEPTION_OVERDUE_HOURS: z.coerce.number().int().positive().max(2147483647).default(24),
+
   // --- Worker ---
   POLL_TRACKING_CRON: z.string().default('17 * * * *'),
   POLL_TRACKING_STALE_HOURS: z.coerce.number().default(2),

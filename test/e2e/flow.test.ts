@@ -60,6 +60,7 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
       CREDENTIALS_ENC_KEYS: randomBytes(32).toString('base64'),
       AUTH_DEV_BYPASS: 'true',
       ENABLE_MOCK_CARRIER: 'true',
+      EXCEPTION_OVERDUE_HOURS: '6',
       PUBLIC_BASE_URL: 'http://localhost:4310',
       ADMIN_WEB_URL: 'http://localhost:5310',
       OIDC_CLIENT_ID: '',
@@ -1354,6 +1355,91 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     await processPendingCallbacks();
     expect((await detail()).items.find((item: { shipment_id: string }) => item.shipment_id === ids[0]))
       .toMatchObject({ status: 'HANDED_OVER', carrier_status: 'PICKED_UP' });
+  });
+
+  it('filters overdue exception work by assignment and restarts the clock after human activity', async () => {
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const pool = mod.db.db();
+    const { rows: events } = await pool.query<{ id: string }>(
+      `INSERT INTO outbox_events (tenant_id, event_type, payload, status, last_error, last_attempt_at)
+       VALUES ($1, 'shipment.status_changed', '{"data":{}}', 'DEAD', 'HTTP 503', now() - interval '10 hours'),
+              ($1, 'shipment.status_changed', '{"data":{}}', 'DEAD', 'HTTP 503', now() - interval '3 hours')
+       RETURNING id`,
+      [tenantId],
+    );
+    const [stale, fresh] = events.map((event) => event.id);
+    const root = '/admin/api/exceptions';
+    const exceptions = async (filters = 'overdue=true') => {
+      const response = await app.inject({ url: `${root}?${filters}`, headers });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().overdue_hours).toBe(6);
+      return response.json().data as { id: string; kind: string }[];
+    };
+    const activity = (kind: string, id: string, action: string, note?: string) => app.inject({
+      method: 'POST', url: `${root}/${kind}/${id}/activity`, headers, payload: { action, note },
+    });
+    const idFor = (id: string | undefined) => expect.objectContaining({ id });
+    const unassigned = await exceptions('overdue=true&assignment=unassigned&kind=webhook');
+    expect(unassigned).toEqual(expect.arrayContaining([expect.objectContaining({ id: stale, is_overdue: true, last_follow_up_at: null })]));
+    expect(unassigned).not.toContainEqual(idFor(fresh));
+
+    expect((await activity('webhook', stale!, 'claim')).statusCode).toBe(200);
+    expect(await exceptions('overdue=true&assignment=mine')).not.toContainEqual(idFor(stale));
+    await pool.query("UPDATE exception_cases SET opened_at = now() - interval '9 hours' WHERE outbox_event_id = $1", [stale]);
+    await pool.query(
+      `UPDATE exception_case_activity SET created_at = now() - interval '9 hours'
+       WHERE case_id = (SELECT id FROM exception_cases WHERE outbox_event_id = $1)`,
+      [stale],
+    );
+    expect(await exceptions('overdue=true&assignment=mine&kind=webhook')).toContainEqual(
+      expect.objectContaining({ id: stale, is_mine: true, last_follow_up_at: expect.any(String) }),
+    );
+    expect((await activity('webhook', stale!, 'note', '已聯絡接收端')).statusCode).toBe(200);
+    expect(await exceptions('overdue=true&assignment=mine')).not.toContainEqual(idFor(stale));
+    await pool.query(
+      `UPDATE exception_case_activity SET created_at = now() - interval '8 hours'
+       WHERE action = 'note' AND case_id = (SELECT id FROM exception_cases WHERE outbox_event_id = $1)`,
+      [stale],
+    );
+
+    const retry = await app.inject({
+      method: 'POST', url: `/admin/api/outbox/${stale}/redeliver?only_dead=true`, headers,
+    });
+    expect(retry.statusCode).toBe(200);
+    const pending = await exceptions('kind=webhook&assignment=mine');
+    expect(pending).toContainEqual(expect.objectContaining({
+      id: stale, case_state: 'pending', is_overdue: false, last_follow_up_at: expect.any(String),
+    }));
+    await pool.query(
+      "UPDATE audit_logs SET created_at = now() - interval '7 hours' WHERE action = 'outbox.redeliver' AND detail->>'event_id' = $1",
+      [stale],
+    );
+    expect(await exceptions('overdue=true')).toContainEqual(expect.objectContaining({ id: stale, case_state: 'pending' }));
+    expect((await mod.dispatcher.dispatchBatch(10, async () => new Response(null, { status: 204 }))).sent).toBe(1);
+    expect(await exceptions('overdue=true&assignment=mine')).not.toContainEqual(idFor(stale));
+    expect(await exceptions('kind=webhook&assignment=mine')).toContainEqual(
+      expect.objectContaining({ id: stale, case_state: 'recovered', is_overdue: false }),
+    );
+
+    const shipment = (await create('overdue-shipment', body({
+      recipient: { name: '驗證失敗', phone: '0912345678', address: '台北市中正區1號' },
+    }))).json().id;
+    expect(await mod.submit.submitShipment(shipment)).toBe('failed');
+    await pool.query("UPDATE shipments SET updated_at = now() - interval '7 hours' WHERE id = $1", [shipment]);
+    expect(await exceptions('overdue=true&assignment=unassigned&kind=shipment')).toContainEqual(idFor(shipment));
+    expect((await activity('shipment', shipment, 'claim')).statusCode).toBe(200);
+    await pool.query("UPDATE exception_cases SET opened_at = now() - interval '9 hours' WHERE shipment_id = $1", [shipment]);
+    await pool.query(
+      `UPDATE exception_case_activity SET created_at = now() - interval '9 hours'
+       WHERE case_id = (SELECT id FROM exception_cases WHERE shipment_id = $1)`,
+      [shipment],
+    );
+    expect(await exceptions('overdue=true&assignment=mine&kind=shipment')).toContainEqual(idFor(shipment));
+    expect((await app.inject({ method: 'POST', url: `/admin/api/shipments/${shipment}/retry`, headers })).statusCode).toBe(200);
+    expect(await exceptions('overdue=true&assignment=mine&kind=shipment')).not.toContainEqual(idFor(shipment));
   });
 
   it('healthz', async () => {

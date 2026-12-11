@@ -6,6 +6,7 @@ import { CallbacksPage } from './pages/Callbacks';
 import { CarrierAccountsPage } from './pages/CarrierAccounts';
 import { DashboardPage } from './pages/Dashboard';
 import { ExceptionsPage } from './pages/Exceptions';
+import { HandoffDetailPage, HandoffsPage } from './pages/Handoffs';
 import { LoginPage } from './pages/Login';
 import { NewShipmentPage, StoreSelectedPage } from './pages/NewShipment';
 import { OutboxPage } from './pages/Outbox';
@@ -56,6 +57,7 @@ function Layout({ me }: { me: Me }) {
         <nav className="nav">
           <NavLink to="/" end>總覽</NavLink>
           <NavLink to="/shipments">託運單</NavLink>
+          <NavLink to="/handoffs">交寄交接</NavLink>
           <NavLink to="/exceptions">物流異常</NavLink>
           <NavLink to="/returns">退件收回</NavLink>
           <NavLink to="/tracking-reconciliation">追蹤差異</NavLink>
@@ -96,6 +98,8 @@ createRoot(document.getElementById('root')!).render(
         <Route element={<RequireLogin />}>
           <Route path="/" element={<DashboardPage />} />
           <Route path="/shipments" element={<ShipmentsPage />} />
+          <Route path="/handoffs" element={<HandoffsPage />} />
+          <Route path="/handoffs/:id" element={<HandoffDetailPage />} />
           <Route path="/exceptions" element={<ExceptionsPage />} />
           <Route path="/returns" element={<ReturnReceiptsPage />} />
           <Route path="/tracking-reconciliation" element={<TrackingReconciliationPage />} />

@@ -1299,6 +1299,63 @@ describe.skipIf(!DB || !REDIS)('end-to-end flow', () => {
     expect((await edit(0, { weight_g: 900 }, failed)).json().error.code).toBe('shipment_draft_locked');
   });
 
+  it('creates one handoff batch and tracks nine handed-over parcels and one missing parcel', async () => {
+    const shipments = await Promise.all(Array.from({ length: 10 }, async (_, i) => {
+      const id = (await create(`handoff-${i}`, body({ external_ref: `HANDOFF-TEST-${i}` }))).json().id;
+      expect(await mod.submit.submitShipment(id)).toBe('submitted');
+      expect(await mod.label.fetchLabel(id)).toBe('stored');
+      return (await shipmentRow(id));
+    }));
+    const ids = shipments.map((shipment) => shipment.id);
+    const unready = (await create('handoff-not-ready')).json().id;
+    const login = await app.inject({ url: '/auth/login' });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const me = await app.inject({ url: '/auth/me', headers: { cookie } });
+    const headers = { cookie, 'x-csrf-token': me.json().csrf_token };
+    const root = '/admin/api/handoffs';
+    const candidates = async () => (await app.inject({ url: root + '/candidates?q=HANDOFF-TEST', headers })).json().data;
+    const batch = (shipment_ids: string[]) => app.inject({ method: 'POST', url: root, headers, payload: { shipment_ids } });
+    expect((await app.inject({ url: root })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'POST', url: root, headers: { cookie }, payload: { shipment_ids: ids } })).statusCode).toBe(403);
+    expect(await candidates()).toHaveLength(10);
+    expect((await batch([ids[0]!, unready])).json().error.code).toBe('handoff_not_ready');
+    expect((await app.inject({ url: root, headers })).json().data).toHaveLength(0);
+
+    const submissions = await Promise.all([batch(ids), batch([...ids].reverse())]);
+    expect(submissions.map((response) => response.statusCode).sort()).toEqual([201, 409]);
+    const winner = submissions.find((response) => response.statusCode === 201)!;
+    const path = `${root}/${winner.json().id}`;
+    const detail = async () => (await app.inject({ url: path, headers })).json();
+    const mark = (id: string, status: string) => app.inject({
+      method: 'PATCH', url: `${path}/items/${id}`, headers, payload: { status },
+    });
+    expect((await detail()).items).toHaveLength(10);
+    expect(await candidates()).toEqual([]);
+    const events = async () => (await mod.db.db().query('SELECT count(*) FROM outbox_events')).rows[0].count;
+    const before = await events();
+
+    const sameCheck = await Promise.all([mark(ids[0]!, 'HANDED_OVER'), mark(ids[0]!, 'HANDED_OVER')]);
+    expect(sameCheck.map((response) => response.json().replayed).sort()).toEqual([false, true]);
+    expect(sameCheck[0]!.json()).toMatchObject({ checked_at: expect.any(String), checked_by: '本機開發者' });
+    expect((await mark(ids[0]!, 'MISSING')).statusCode).toBe(409);
+    for (const id of ids.slice(1, 9)) expect((await mark(id, 'HANDED_OVER')).statusCode).toBe(200);
+    expect((await mark(ids[9]!, 'MISSING')).statusCode).toBe(200);
+    const done = await detail();
+    expect(done.items.filter((item: { status: string }) => item.status === 'HANDED_OVER')).toHaveLength(9);
+    expect(done.items.filter((item: { status: string }) => item.status === 'MISSING')).toEqual([expect.objectContaining({ shipment_id: ids[9] })]);
+    expect(done.items.every((item: { carrier_status: string }) => item.carrier_status === 'READY_TO_SHIP')).toBe(true);
+    expect(await events()).toBe(before);
+    expect((await mod.db.db().query("SELECT 1 FROM audit_logs WHERE action = 'shipment.handoff_confirmed' AND target_id = $1", [ids[0]])).rowCount).toBe(1);
+    expect(await candidates()).toEqual([expect.objectContaining({ id: ids[9] })]);
+
+    expect((await batch([ids[9]!])).statusCode).toBe(201);
+    expect((await detail()).items.find((item: { shipment_id: string }) => item.shipment_id === ids[9]).status).toBe('MISSING');
+    expect((await sendMockCallback(shipments[0]!.tracking_number!, 'M10', new Date().toISOString())).statusCode).toBe(200);
+    await processPendingCallbacks();
+    expect((await detail()).items.find((item: { shipment_id: string }) => item.shipment_id === ids[0]))
+      .toMatchObject({ status: 'HANDED_OVER', carrier_status: 'PICKED_UP' });
+  });
+
   it('healthz', async () => {
     const r = await app.inject({ method: 'GET', url: '/healthz' });
     expect(r.json()).toEqual({ ok: true, checks: { db: 'ok', redis: 'ok' } });

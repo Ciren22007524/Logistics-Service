@@ -45,6 +45,7 @@ import { exceptionTarget, registerExceptionCases, validBigintId } from './except
 import { registerShippingPerformance } from './shipping-performance.js';
 import { registerShipmentImport } from './shipment-import.js';
 import { registerReturnReceipts } from './return-receipts.js';
+import { registerHandoffBatches } from './handoff-batches.js';
 import { registerAdminTrackingLinks } from '../api/tracking-link.js';
 
 const actorOf = (req: { admin?: { email: string | null; sub: string } }): Actor => ({
@@ -71,6 +72,7 @@ export async function adminRoutes(app: FastifyInstance) {
   registerShipmentImport(app, actorOf);
   registerAdminTrackingLinks(app, actorOf);
   registerReturnReceipts(app, actorOf);
+  registerHandoffBatches(app, actorOf);
 
   app.get('/dashboard', async () => {
     const [byStatus, outbox, callbacks, recentFailed] = await Promise.all([

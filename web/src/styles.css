@@ -171,7 +171,7 @@ pre.json { background: var(--gray-weak); border-radius: 8px; padding: 10px; over
 .login-card button { width: 100%; justify-content: center; padding: 10px; margin-top: 16px; }
 
 @media (max-width: 860px) {
-  .layout { grid-template-columns: 1fr; }
+  .layout { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .sidebar { position: static; height: auto; flex-direction: row; flex-wrap: wrap; padding: 10px; }
   .brand { padding: 4px 8px; }
   .nav { display: flex; flex-wrap: wrap; gap: 2px; }
